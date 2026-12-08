@@ -40,7 +40,15 @@ $BIN init dev.vmtr --size 4G
 # $BIN import rootfs.raw dev.vmtr
 
 # Run with an ARM64 Linux kernel + vsock-NBD initramfs (see scripts/make-guest.sh)
-$BIN run dev.vmtr --kernel vmlinuz --initrd initrd.img --cpus 2 --memory 1024
+$BIN run dev.vmtr --kernel guest/vmlinuz --initrd guest/initrd.img --cpus 2 --memory 1024
+
+# Forward any guest service port over vsock (repeatable, works headless for multi-VM setups)
+$BIN run dev.vmtr --kernel guest/vmlinuz --initrd guest/initrd.img --headless --port 5433:5432
+```
+
+## Examples
+
+- **[examples/postgres/](examples/postgres/README.md):** Branch a single seeded Alpine + PostgreSQL `.vmtr` image into 3 isolated Linux VMs and run all 3 side-by-side on `localhost:55431`–`55433` in under a second.
 
 # From another terminal while the VM is running:
 $BIN mark dev.vmtr before-apt-upgrade           # fast disk CoW snapshot

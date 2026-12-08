@@ -2,6 +2,11 @@ import Foundation
 import Virtualization
 import CVMtr
 
+struct PortForward {
+    let hostPort: UInt16
+    let guestPort: UInt32
+}
+
 struct VMRunConfig {
     let vmtrPath: String
     let kernelPath: String
@@ -11,6 +16,8 @@ struct VMRunConfig {
     let memoryMB: UInt64
     let nbdPort: UInt32
     let restoreState: Bool
+    let headless: Bool
+    let portForwards: [PortForward]
 }
 
 /// Bridges incoming vsock connections on `nbdPort` to `vmtr_nbd_serve`.
@@ -52,6 +59,7 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
     private var nbdListener: VZVirtioSocketListener!
     private var ctlFD: Int32 = -1
     private var ctlPath: String
+    private var fwdFDs: [Int32] = []
     private var origTermios = termios()
     private var rawModeEnabled = false
 
@@ -70,6 +78,7 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
 
     deinit {
         restoreTerminal()
+        for f in fwdFDs { close(f) }
         if ctlFD >= 0 { close(ctlFD) }
         unlink(ctlPath)
         vmtr_close(store)
@@ -108,10 +117,19 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         config.bootLoader = boot
 
         let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
-        serial.attachment = VZFileHandleSerialPortAttachment(
-            fileHandleForReading: FileHandle.standardInput,
-            fileHandleForWriting: FileHandle.standardOutput
-        )
+        if cfg.headless {
+            let nullRead = FileHandle(forReadingAtPath: "/dev/null")!
+            let nullWrite = FileHandle(forWritingAtPath: "/dev/null")!
+            serial.attachment = VZFileHandleSerialPortAttachment(
+                fileHandleForReading: nullRead,
+                fileHandleForWriting: nullWrite
+            )
+        } else {
+            serial.attachment = VZFileHandleSerialPortAttachment(
+                fileHandleForReading: FileHandle.standardInput,
+                fileHandleForWriting: FileHandle.standardOutput
+            )
+        }
         config.serialPorts = [serial]
 
         let net = VZVirtioNetworkDeviceConfiguration()
@@ -173,11 +191,26 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             let reply = self.performLiveSnapshot(mark: name, withRam: withRam)
             _ = reply.withCString { write(cfd, $0, strlen($0)) }
         } else if cmd == "STOP" {
-            vmQueue.async {
-                _ = try? self.vm.requestStop()
-            }
             let reply = "OK stopping\n"
             _ = reply.withCString { write(cfd, $0, strlen($0)) }
+            vmQueue.async {
+                _ = try? self.vm.requestStop()
+                // Fallback if guest has no ACPI handler (e.g. minimal /sbin/init):
+                // pause, commit a final CoW root, and stop cleanly after 1.5s.
+                self.vmQueue.asyncAfter(deadline: .now() + 1.5) {
+                    self.vm.pause { _ in
+                        var gen: UInt64 = 0
+                        var errBuf = [CChar](repeating: 0, count: 256)
+                        if vmtr_commit(self.store, "", nil, 0, &gen, &errBuf, errBuf.count) == 0 {
+                            fputs("vm-tr: committed root \(gen) on stop\n", stderr)
+                        }
+                        self.vm.stop { _ in
+                            self.restoreTerminal()
+                            exit(0)
+                        }
+                    }
+                }
+            }
         } else {
             let reply = "ERR unknown command\n"
             _ = reply.withCString { write(cfd, $0, strlen($0)) }
@@ -241,6 +274,84 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         return result
     }
 
+    private func startPortForwards() {
+        for pf in cfg.portForwards {
+            let lfd = socket(AF_INET, SOCK_STREAM, 0)
+            guard lfd >= 0 else { continue }
+            var one: Int32 = 1
+            setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = pf.hostPort.bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard rc == 0, Darwin.listen(lfd, 64) == 0 else {
+                fputs("vm-tr: warning: could not bind 127.0.0.1:\(pf.hostPort)\n", stderr)
+                close(lfd)
+                continue
+            }
+            fwdFDs.append(lfd)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                while let self = self {
+                    let cfd = accept(lfd, nil, nil)
+                    if cfd < 0 { break }
+                    self.bridgeTCPToVsock(tcpFD: cfd, guestPort: pf.guestPort)
+                }
+            }
+        }
+    }
+
+    private func bridgeTCPToVsock(tcpFD: Int32, guestPort: UInt32) {
+        vmQueue.async {
+            guard let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice else {
+                close(tcpFD)
+                return
+            }
+            sockDev.connect(toPort: guestPort) { result in
+                switch result {
+                case .failure:
+                    close(tcpFD)
+                case .success(let conn):
+                    let vfd = dup(conn.fileDescriptor)
+                    guard vfd >= 0 else { close(tcpFD); return }
+                    let pump: (Int32, Int32, DispatchGroup) -> Void = { src, dst, grp in
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            var buf = [UInt8](repeating: 0, count: 65536)
+                            while true {
+                                let n = read(src, &buf, buf.count)
+                                if n <= 0 { break }
+                                var off = 0
+                                while off < n {
+                                    let w = buf.withUnsafeBytes { ptr in
+                                        write(dst, ptr.baseAddress!.advanced(by: off), n - off)
+                                    }
+                                    if w <= 0 { off = n; break }
+                                    off += w
+                                }
+                            }
+                            shutdown(dst, SHUT_WR)
+                            grp.leave()
+                        }
+                    }
+                    let grp = DispatchGroup()
+                    grp.enter(); grp.enter()
+                    pump(tcpFD, vfd, grp)
+                    pump(vfd, tcpFD, grp)
+                    grp.notify(queue: DispatchQueue.global(qos: .utility)) {
+                        withExtendedLifetime(conn) {
+                            close(tcpFD)
+                            close(vfd)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func run() throws {
         let config = try buildConfiguration()
         self.vm = VZVirtualMachine(configuration: config, queue: vmQueue)
@@ -251,7 +362,10 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         self.nbdListener.delegate = self.nbdDelegate
 
         startControlSocket()
-        enableRawTerminal()
+        startPortForwards()
+        if !cfg.headless {
+            enableRawTerminal()
+        }
 
         let doneSem = DispatchSemaphore(value: 0)
         var startError: Error?

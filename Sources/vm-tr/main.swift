@@ -61,7 +61,7 @@ func printUsage() -> Never {
     usage: vm-tr init FILE --size SIZE
            vm-tr import RAW.img FILE
            vm-tr export FILE RAW.img [GEN|MARK]
-           vm-tr run FILE --kernel VMLINUZ [--initrd INITRD] [--cpus N] [--memory MB] [--cmdline STR] [--restore-state]
+           vm-tr run FILE --kernel VMLINUZ [--initrd INITRD] [--cpus N] [--memory MB] [--port HOST:GUEST]... [--headless] [--cmdline STR] [--restore-state]
            vm-tr mark FILE NAME [--with-ram]
            vm-tr stop FILE
            vm-tr roots FILE
@@ -220,6 +220,8 @@ case "run":
     var cpus = 2
     var memoryMB: UInt64 = 1024
     var restoreState = false
+    var headless = false
+    var portForwards: [PortForward] = []
     var i = 3
     while i < args.count {
         switch args[i] {
@@ -238,6 +240,16 @@ case "run":
         case "--memory":
             guard i + 1 < args.count, let v = UInt64(args[i + 1]) else { die("--memory needs MB") }
             memoryMB = v; i += 2
+        case "--port", "-p":
+            guard i + 1 < args.count else { die("--port needs HOST:GUEST") }
+            let parts = args[i + 1].split(separator: ":")
+            guard parts.count == 2, let hp = UInt16(parts[0]), let gp = UInt32(parts[1]) else {
+                die("invalid --port '\(args[i + 1])' (expected HOST:GUEST, e.g. 5433:5432)")
+            }
+            portForwards.append(PortForward(hostPort: hp, guestPort: gp))
+            i += 2
+        case "--headless":
+            headless = true; i += 1
         case "--restore-state":
             restoreState = true; i += 1
         default:
@@ -253,7 +265,9 @@ case "run":
         cpus: cpus,
         memoryMB: memoryMB,
         nbdPort: UInt32(VMTR_NBD_DEFAULT_PORT),
-        restoreState: restoreState
+        restoreState: restoreState,
+        headless: headless,
+        portForwards: portForwards
     )
     do {
         let runner = try VTRunner(cfg: cfg)
