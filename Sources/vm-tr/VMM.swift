@@ -194,10 +194,21 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             let reply = "OK stopping\n"
             _ = reply.withCString { write(cfd, $0, strlen($0)) }
             vmQueue.async {
+                // 1. Ask in-guest vmtr-agent for clean SIGTERM -> sync -> poweroff.
+                if let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice {
+                    sockDev.connect(toPort: 10810) { res in
+                        if case .success(let conn) = res {
+                            var hdr: [UInt8] = [0x02, 0x00, 0x00, 0x00]
+                            _ = write(conn.fileDescriptor, &hdr, 4)
+                            var ack: UInt8 = 0
+                            _ = read(conn.fileDescriptor, &ack, 1)
+                            conn.close()
+                        }
+                    }
+                }
                 _ = try? self.vm.requestStop()
-                // Fallback if guest has no ACPI handler (e.g. minimal /sbin/init):
-                // pause, commit a final CoW root, and stop cleanly after 1.5s.
-                self.vmQueue.asyncAfter(deadline: .now() + 1.5) {
+                // 2. Fallback if guest has no agent / is hung: pause, commit root, stop.
+                self.vmQueue.asyncAfter(deadline: .now() + 3.0) {
                     self.vm.pause { _ in
                         var gen: UInt64 = 0
                         var errBuf = [CChar](repeating: 0, count: 256)
@@ -306,45 +317,66 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
     }
 
     private func bridgeTCPToVsock(tcpFD: Int32, guestPort: UInt32) {
+        var one: Int32 = 1
+        setsockopt(tcpFD, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
         vmQueue.async {
             guard let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice else {
                 close(tcpFD)
                 return
             }
-            sockDev.connect(toPort: guestPort) { result in
+            // Connect to the built-in initrd vmtr-agent on vsock port 10810.
+            sockDev.connect(toPort: 10810) { result in
                 switch result {
                 case .failure:
                     close(tcpFD)
                 case .success(let conn):
                     let vfd = dup(conn.fileDescriptor)
                     guard vfd >= 0 else { close(tcpFD); return }
-                    let pump: (Int32, Int32, DispatchGroup) -> Void = { src, dst, grp in
-                        DispatchQueue.global(qos: .userInitiated).async {
-                            var buf = [UInt8](repeating: 0, count: 65536)
-                            while true {
-                                let n = read(src, &buf, buf.count)
-                                if n <= 0 { break }
-                                var off = 0
-                                while off < n {
-                                    let w = buf.withUnsafeBytes { ptr in
-                                        write(dst, ptr.baseAddress!.advanced(by: off), n - off)
-                                    }
-                                    if w <= 0 { off = n; break }
-                                    off += w
-                                }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        // Send 4-byte CMD_TCP_CONNECT header [0x01, 0x00, port_hi, port_lo]
+                        var hdr: [UInt8] = [
+                            0x01, 0x00,
+                            UInt8((guestPort >> 8) & 0xff),
+                            UInt8(guestPort & 0xff)
+                        ]
+                        var ack: UInt8 = 1
+                        guard write(vfd, &hdr, 4) == 4,
+                              read(vfd, &ack, 1) == 1,
+                              ack == 0 else {
+                            withExtendedLifetime(conn) {
+                                close(tcpFD)
+                                close(vfd)
                             }
-                            shutdown(dst, SHUT_WR)
-                            grp.leave()
+                            return
                         }
-                    }
-                    let grp = DispatchGroup()
-                    grp.enter(); grp.enter()
-                    pump(tcpFD, vfd, grp)
-                    pump(vfd, tcpFD, grp)
-                    grp.notify(queue: DispatchQueue.global(qos: .utility)) {
-                        withExtendedLifetime(conn) {
-                            close(tcpFD)
-                            close(vfd)
+                        let pump: (Int32, Int32, DispatchGroup) -> Void = { src, dst, grp in
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                var buf = [UInt8](repeating: 0, count: 65536)
+                                while true {
+                                    let n = read(src, &buf, buf.count)
+                                    if n <= 0 { break }
+                                    var off = 0
+                                    while off < n {
+                                        let w = buf.withUnsafeBytes { ptr in
+                                            write(dst, ptr.baseAddress!.advanced(by: off), n - off)
+                                        }
+                                        if w <= 0 { off = n; break }
+                                        off += w
+                                    }
+                                }
+                                shutdown(dst, SHUT_WR)
+                                grp.leave()
+                            }
+                        }
+                        let grp = DispatchGroup()
+                        grp.enter(); grp.enter()
+                        pump(tcpFD, vfd, grp)
+                        pump(vfd, tcpFD, grp)
+                        grp.notify(queue: DispatchQueue.global(qos: .utility)) {
+                            withExtendedLifetime(conn) {
+                                close(tcpFD)
+                                close(vfd)
+                            }
                         }
                     }
                 }

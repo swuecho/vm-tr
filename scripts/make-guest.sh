@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 OUT="$PWD/guest"
 mkdir -p "$OUT"
 
-docker run --rm --platform linux/arm64 -v "$OUT:/out" alpine:3.21 sh -eux -c '
+docker run --rm --platform linux/arm64 -v "$OUT:/out" -v "$PWD/scripts:/scripts:ro" alpine:3.21 sh -eux -c '
 apk add --no-cache linux-virt linux-headers gcc musl-dev busybox-static e2fsprogs cpio gzip kmod
 
 # 1. Extract uncompressed ARM64 Image from Alpine EFI zboot vmlinuz-virt
@@ -174,6 +174,7 @@ int main(int argc, char **argv) {
 }
 EOF
 gcc -O2 -static /tmp/vsock_nbd.c -lpthread -o /tmp/vsock-nbd
+gcc -O2 -Wall -Wextra -static /scripts/vmtr_agent.c -lpthread -o /tmp/vmtr-agent
 
 # 3. Assemble initramfs
 KVER=$(ls /lib/modules | head -1)
@@ -181,6 +182,7 @@ IR=/tmp/initrd
 mkdir -p "$IR/bin" "$IR/sbin" "$IR/proc" "$IR/sys" "$IR/dev" "$IR/newroot" "$IR/lib/modules/$KVER"
 cp /bin/busybox.static "$IR/bin/busybox"
 cp /tmp/vsock-nbd "$IR/sbin/vsock-nbd"
+cp /tmp/vmtr-agent "$IR/sbin/vmtr-agent"
 for cmd in sh mount umount mkdir sleep switch_root modprobe insmod ls cat dmesg poweroff echo; do
   ln -s busybox "$IR/bin/$cmd"
 done
@@ -211,6 +213,7 @@ modprobe nbd max_part=8
 modprobe crc32c_generic 2>/dev/null || true
 modprobe ext4 2>/dev/null || true
 
+/sbin/vmtr-agent
 /sbin/vsock-nbd /dev/nbd0 10809
 while [ "$(cat /sys/block/nbd0/size 2>/dev/null)" = "0" ]; do sleep 0.05; done
 mount -t ext4 /dev/nbd0 /newroot
