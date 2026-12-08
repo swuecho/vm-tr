@@ -1,0 +1,6 @@
+module CVMtr {
+    header "vmtr_format.h"
+    header "vmtr_store.h"
+    header "vmtr_nbd.h"
+    export *
+}

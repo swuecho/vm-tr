@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+.DS_Store
+*.vmtr
+*.vmtr.ctl
+*.raw
+*.vzsave
