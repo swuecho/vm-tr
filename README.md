@@ -47,8 +47,8 @@ macOS Host (Swift + Virtualization.framework)           ARM64 Linux Guest
 Download the latest Apple Silicon release tarball (includes `vm-tr` + prebuilt Linux 6.12 `vmlinuz`, `initrd.img`, and `alpine.vmtr` template):
 
 ```bash
-tar -xzf vm-tr-v0.2.0-darwin-arm64.tar.gz
-./vm-tr-v0.2.0-darwin-arm64/install.sh   # installs to ~/.local (override with PREFIX=/usr/local)
+tar -xzf vm-tr-v0.3.0-darwin-arm64.tar.gz
+./vm-tr-v0.3.0-darwin-arm64/install.sh   # installs to ~/.local (override with PREFIX=/usr/local)
 ```
 
 Then boot a fresh Alpine Linux VM in two commands:

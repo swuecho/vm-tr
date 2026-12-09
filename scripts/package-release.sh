@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-v0.2.0}"
+VERSION="${1:-v0.3.0}"
 ARCH="darwin-arm64"
 PKG="vm-tr-${VERSION}-${ARCH}"
 STAGE="dist/${PKG}"
