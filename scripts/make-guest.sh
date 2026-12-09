@@ -183,13 +183,22 @@ mkdir -p "$IR/bin" "$IR/sbin" "$IR/proc" "$IR/sys" "$IR/dev" "$IR/newroot" "$IR/
 cp /bin/busybox.static "$IR/bin/busybox"
 cp /tmp/vsock-nbd "$IR/sbin/vsock-nbd"
 cp /tmp/vmtr-agent "$IR/sbin/vmtr-agent"
-for cmd in sh mount umount mkdir sleep switch_root modprobe insmod ls cat dmesg poweroff echo; do
+for cmd in sh mount umount mkdir sleep switch_root modprobe insmod ls cat dmesg poweroff echo tar gzip gunzip find rm cp mv sed awk grep ln chmod touch sync ip udhcpc; do
   ln -s busybox "$IR/bin/$cmd"
 done
 
-# Copy kernel modules needed for vsock + nbd + ext4 + virtio
+# Copy mke2fs and its shared libs so initrd can format ext4 directly for `vm-tr pull`
+cp /sbin/mke2fs "$IR/sbin/mke2fs"
+for lib in $(ldd /sbin/mke2fs | awk '\''/=>/ {print $3} /ld-musl/ {print $1}'\''); do
+  if [ -e "$lib" ]; then
+    mkdir -p "$IR$(dirname "$lib")"
+    cp -L "$lib" "$IR$lib"
+  fi
+done
+
+# Copy kernel modules needed for vsock + nbd + ext4 + virtiofs + virtio_net
 cp /lib/modules/$KVER/modules.* "$IR/lib/modules/$KVER/" 2>/dev/null || true
-for sub in kernel/drivers/block/nbd* kernel/net/vmw_vsock kernel/drivers/virtio kernel/drivers/char/virtio_console* kernel/fs/ext4 kernel/fs/jbd2 kernel/fs/mbcache* kernel/fs/fuse kernel/lib/crc* kernel/crypto/crc*; do
+for sub in kernel/drivers/block/nbd* kernel/net/vmw_vsock kernel/net/packet kernel/drivers/virtio kernel/drivers/char/virtio_console* kernel/drivers/net/virtio_net* kernel/drivers/net/net_failover* kernel/net/core/failover* kernel/fs/ext4 kernel/fs/jbd2 kernel/fs/mbcache* kernel/fs/fuse kernel/lib/crc* kernel/crypto/crc*; do
   for p in /lib/modules/$KVER/$sub; do
     if [ -e "$p" ]; then
       rel=${p#/lib/modules/$KVER/}
@@ -213,10 +222,40 @@ modprobe nbd max_part=8
 modprobe crc32c_generic 2>/dev/null || true
 modprobe ext4 2>/dev/null || true
 modprobe virtiofs 2>/dev/null || true
+modprobe virtio_net 2>/dev/null || true
+modprobe af_packet 2>/dev/null || true
 
 /sbin/vmtr-agent
 /sbin/vsock-nbd /dev/nbd0 10809
 while [ "$(cat /sys/block/nbd0/size 2>/dev/null)" = "0" ]; do sleep 0.05; done
+
+# Check for one-shot OCI builder mode (vmtr.build=/work/build.sh)
+BUILD_SCRIPT=""
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    vmtr.build=*) BUILD_SCRIPT="${arg#vmtr.build=}" ;;
+  esac
+done
+
+if [ -n "$BUILD_SCRIPT" ]; then
+  for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+      vmtr.mount=*)
+        spec="${arg#vmtr.mount=}"
+        tag="${spec%%:*}"
+        gpath="${spec#*:}"
+        mkdir -p "$gpath"
+        mount -t virtiofs "$tag" "$gpath"
+        ;;
+    esac
+  done
+  sh "$BUILD_SCRIPT"
+  RC=$?
+  sync
+  echo "[vmtr-build] exit=$RC"
+  poweroff -f
+fi
+
 mount -t ext4 /dev/nbd0 /newroot
 for arg in $(cat /proc/cmdline); do
   case "$arg" in
@@ -238,12 +277,38 @@ chmod +x "$IR/init"
 RF=/tmp/rootfs
 mkdir -p "$RF/bin" "$RF/sbin" "$RF/etc" "$RF/proc" "$RF/sys" "$RF/dev" "$RF/tmp" "$RF/root" "$RF/var" "$RF/run" "$RF/usr/bin"
 cp /bin/busybox.static "$RF/bin/busybox"
-for cmd in sh ash ls cat echo mkdir rm cp mv touch sync mount umount ps uname free df dd grep awk sed vi poweroff reboot ip udhcpc hostname id; do
+for cmd in sh ash ls cat echo mkdir rm cp mv touch sync mount umount ps uname free df dd grep awk sed vi poweroff reboot ip udhcpc hostname id ping wget; do
   ln -s busybox "$RF/bin/$cmd"
 done
 echo "vm-tr" > "$RF/etc/hostname"
 echo "root:x:0:0:root:/root:/bin/sh" > "$RF/etc/passwd"
 echo "root:x:0:" > "$RF/etc/group"
+
+cat > "$RF/sbin/udhcpc.script" << '\''EOF'\''
+#!/bin/sh
+case "$1" in
+  deconfig)
+    ip addr flush dev "$interface" 2>/dev/null || true
+    ;;
+  bound|renew)
+    ip addr flush dev "$interface" 2>/dev/null || true
+    ip addr add "$ip/${mask:-24}" dev "$interface"
+    if [ -n "$router" ]; then
+      for r in $router; do
+        ip route replace default via "$r" dev "$interface"
+        break
+      done
+    fi
+    if [ -n "$dns" ]; then
+      : > /etc/resolv.conf
+      for d in $dns; do
+        echo "nameserver $d" >> /etc/resolv.conf
+      done
+    fi
+    ;;
+esac
+EOF
+chmod +x "$RF/sbin/udhcpc.script"
 
 cat > "$RF/sbin/init" << '\''EOF'\''
 #!/bin/sh
@@ -253,6 +318,11 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 hostname -F /etc/hostname
+ip link set lo up 2>/dev/null || true
+if [ -d /sys/class/net/eth0 ]; then
+  ip link set eth0 up 2>/dev/null || true
+  udhcpc -i eth0 -q -n -s /sbin/udhcpc.script >/dev/null 2>&1 &
+fi
 echo ""
 echo "=== Welcome to Alpine Linux on vm-tr (single-file CoW .vmtr over vsock/NBD) ==="
 uname -a

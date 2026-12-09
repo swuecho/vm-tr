@@ -162,6 +162,7 @@ func execControl(_ vmtrPath: String, command: String, streamToStdout: Bool) -> (
 func printUsage() -> Never {
     fputs("""
     usage: vm-tr init FILE [--size SIZE | --alpine]
+           vm-tr pull IMAGE [OUT.vmtr] [--size SIZE] [--kernel VMLINUZ] [--initrd INITRD]
            vm-tr import RAW.img FILE
            vm-tr export FILE RAW.img [GEN|MARK]
            vm-tr run FILE [--kernel VMLINUZ] [--initrd INITRD] [--cpus N] [--memory MB] [--port HOST:GUEST]... [--mount HOST:GUEST[:ro]]... [--headless] [--cmdline STR] [--restore-state]
@@ -308,6 +309,48 @@ case "init":
             die(String(cString: errBuf))
         }
         print("initialized \(file) (\(sizeStr), sparse CoW root 1)")
+    }
+
+case "pull":
+    let image = args[2]
+    var outFile: String?
+    var sizeStr = "2G"
+    var kernelOpt: String?
+    var initrdOpt: String?
+    var i = 3
+    while i < args.count {
+        switch args[i] {
+        case "--size":
+            guard i + 1 < args.count else { die("--size needs a value (e.g. 2G)") }
+            sizeStr = args[i + 1]; i += 2
+        case "--kernel":
+            guard i + 1 < args.count else { die("--kernel needs a path") }
+            kernelOpt = args[i + 1]; i += 2
+        case "--initrd":
+            guard i + 1 < args.count else { die("--initrd needs a path") }
+            initrdOpt = args[i + 1]; i += 2
+        default:
+            if !args[i].hasPrefix("-") && outFile == nil {
+                outFile = args[i]; i += 1
+            } else {
+                die("unknown option \(args[i])")
+            }
+        }
+    }
+    guard let selfExe = Bundle.main.executableURL?.path else {
+        die("could not resolve vm-tr executable path")
+    }
+    do {
+        try VmtrOCI.pull(
+            image: image,
+            outFile: outFile,
+            sizeStr: sizeStr,
+            kernelOpt: kernelOpt,
+            initrdOpt: initrdOpt,
+            selfExe: selfExe
+        )
+    } catch {
+        die(error.localizedDescription)
     }
 
 case "status":

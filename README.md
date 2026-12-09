@@ -10,6 +10,7 @@
 - **No 2-VM cap:** Apple's 2-VM limit applies only to macOS guests; Linux guests have no framework limit (run 10–20+ headless VMs concurrently).
 - **Transparent port forwarding, zero-SSH `exec`/`cp`, & fast shutdown:** A tiny static `vmtr-agent` baked into `initrd.img` handles `--port HOST:GUEST` forwarding, `vm-tr exec` / `vm-tr cp` over `vsock`, and fast graceful `vm-tr stop`—zero extra binaries required inside your guest rootfs.
 - **Host directory sharing (`--mount`):** Share any macOS directory into the guest via Apple's native VirtioFS (`--mount ./repo:/work` or `:ro`), auto-mounted before `/sbin/init`.
+- **Zero-Docker OCI image pull (`vm-tr pull`):** Pull any `linux/arm64` image directly from Docker Hub / GHCR (`vm-tr pull python:3.12-alpine`) into a bootable `.vmtr` file with outbound NAT networking—no Docker required.
 - **Zero lock-in:** Import any raw ext4 disk image (`vm-tr import`) and export any root back to raw (`vm-tr export`).
 
 ---
@@ -53,11 +54,12 @@ tar -xzf vm-tr-v0.3.0-darwin-arm64.tar.gz
 ./vm-tr-v0.3.0-darwin-arm64/install.sh   # installs to ~/.local (override with PREFIX=/usr/local)
 ```
 
-Then boot a fresh Alpine Linux VM in two commands:
+Then boot a fresh Alpine Linux VM or pull any ARM64 OCI image (zero Docker):
 
 ```bash
-vm-tr init dev.vmtr --alpine   # instant CoW clone of the bundled Alpine template
-vm-tr run dev.vmtr             # auto-discovers bundled vmlinuz & initrd (~0.3s boot)
+vm-tr init dev.vmtr --alpine          # instant CoW clone of the bundled Alpine template
+vm-tr pull python:3.12-alpine py.vmtr # or pull any Docker Hub / GHCR arm64 image directly
+vm-tr run py.vmtr                     # auto-discovers bundled vmlinuz & initrd (~0.3s boot)
 ```
 
 Or build from source:
@@ -171,6 +173,7 @@ examples/postgres/README.md):** Pre-seed one Alpine + PostgreSQL 17 `.vmtr` imag
 | Command | Description |
 |---|---|
 | `vm-tr init FILE [--size SIZE \| --alpine]` | Create a new empty sparse `.vmtr` disk image (`4G` default) or CoW-clone the bundled Alpine template. |
+| `vm-tr pull IMAGE [OUT.vmtr] [--size SIZE]` | Pull a `linux/arm64` OCI image from Docker Hub / GHCR directly into a `.vmtr` VM (zero Docker). |
 | `vm-tr import RAW.img FILE` | Pack a raw disk image into `.vmtr` (skips zero blocks, marks `imported`). |
 | `vm-tr export FILE RAW.img [GEN\|MARK]` | Export the head root (or a specific generation/mark) to a sparse raw image. |
 | `vm-tr run FILE [OPTIONS]` | Boot the VM (auto-discovers bundled `--kernel`/`--initrd`; supports `--cpus`, `--memory`, `--port H:G`, `--mount HOST:GUEST[:ro]`, `--headless`, `--cmdline`, `--restore-state`). |

@@ -107,6 +107,19 @@ enum VmtrMCP {
                 ]
             ],
             [
+                "name": "vm_pull",
+                "description": "Pull a linux/arm64 OCI image directly from Docker Hub / GHCR (zero Docker) into a bootable single-file CoW .vmtr Linux VM with outbound networking.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "image": ["type": "string", "description": "OCI image ref (e.g. 'python:3.12-alpine', 'node:22-alpine', 'alpine:3.21')"],
+                        "file": ["type": "string", "description": "Optional output .vmtr path"],
+                        "size": ["type": "string", "description": "Virtual ext4 disk size (default: '2G', sparse on disk)"]
+                    ],
+                    "required": ["image"]
+                ]
+            ],
+            [
                 "name": "vm_start",
                 "description": "Boot a .vmtr Linux VM headless in the background (~0.3s) and wait until its in-guest vsock agent is ready for vm_exec.",
                 "inputSchema": [
@@ -259,6 +272,14 @@ enum VmtrMCP {
             } else if let sz = args["size"] as? String {
                 cliArgs += ["--size", sz]
             }
+            let (rc, out) = runSubcommand(selfExe, cliArgs)
+            return (out, rc != 0)
+
+        case "vm_pull":
+            guard let image = args["image"] as? String else { return ("missing 'image'", true) }
+            var cliArgs = ["pull", image]
+            if let file = args["file"] as? String, !file.isEmpty { cliArgs.append(file) }
+            if let sz = args["size"] as? String, !sz.isEmpty { cliArgs += ["--size", sz] }
             let (rc, out) = runSubcommand(selfExe, cliArgs)
             return (out, rc != 0)
 
