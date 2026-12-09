@@ -38,7 +38,9 @@ macOS Host (Swift + Virtualization.framework)           ARM64 Linux Guest
 
 - **macOS 14+** on **Apple Silicon** (`arm64`)
 - **Xcode Command Line Tools** (`swift`, `cc`, `codesign`)
-- **Docker** (e.g. OrbStack / Docker Desktop, optional) — only needed to run `scripts/make-guest.sh` or `examples/postgres/build-pg-image.sh`
+- **Docker** (e.g. OrbStack / Docker Desktop, optional) — only needed to run `scripts/make-guest.sh` or `docs/
+  architecture.md   System architecture, .vmtr v1 CoW format, boot flow, and vsock agent protocol
+examples/postgres/build-pg-image.sh`
 
 ---
 
@@ -156,7 +158,11 @@ Exposes 10 composable primitives: `vm_init`, `vm_start` (with `--port` and `--mo
 
 ## Examples
 
-- **[examples/postgres/](examples/postgres/README.md):** Pre-seed one Alpine + PostgreSQL 17 `.vmtr` image, CoW-branch it into **3 isolated Linux VMs**, and boot all 3 simultaneously on `localhost:55431`–`55433` (~10 seconds end-to-end).
+- **[docs/
+  architecture.md   System architecture, .vmtr v1 CoW format, boot flow, and vsock agent protocol
+examples/postgres/](docs/
+  architecture.md   System architecture, .vmtr v1 CoW format, boot flow, and vsock agent protocol
+examples/postgres/README.md):** Pre-seed one Alpine + PostgreSQL 17 `.vmtr` image, CoW-branch it into **3 isolated Linux VMs**, and boot all 3 simultaneously on `localhost:55431`–`55433` (~10 seconds end-to-end).
 
 ---
 
@@ -171,6 +177,7 @@ Exposes 10 composable primitives: `vm_init`, `vm_start` (with `--port` and `--mo
 | `vm-tr exec FILE [--] CMD...` | Execute a command inside a running VM over `vsock` (streams output and propagates exit code, zero SSH). |
 | `vm-tr cp SRC DST` | Copy a file between host and running VM over `vsock` (`LOCAL VM.vmtr:GUEST` or `VM.vmtr:GUEST LOCAL`). |
 | `vm-tr status FILE` | Show running/stopped state (and PID), head root/mark, root count, and on-disk vs. apparent size. |
+| `vm-tr ps [DIR] [-a\|--all]` | List running `.vmtr` VMs in `DIR` (default `.`; pass `-a` to include stopped `.vmtr` files). |
 | `vm-tr mark FILE NAME [--with-ram]` | Commit a named immutable root (live via control socket if running, or offline). |
 | `vm-tr stop FILE` | Gracefully shut down a running VM and commit a final root. |
 | `vm-tr roots FILE` | List all kept roots (generation, block, timestamp, live 8 KB pages, marks, head). |
@@ -183,14 +190,9 @@ Exposes 10 composable primitives: `vm_init`, `vm_start` (with `--port` and `--mo
 
 ---
 
-## On-Disk Format (`.vmtr` v1)
+## On-Disk Format & Internals
 
-Inspired by [`pgtr-file`](https://github.com/swuecho/pgtr-file):
-
-- **8 KB blocks** addressed by 32-bit block numbers (up to 32 TB per file).
-- **Dual alternating header slots (blocks 0 & 1)** sealed with hardware-accelerated CRC-32C; the valid slot with the higher sequence number wins.
-- **Immutable roots (`VmtrRoot`):** Each root points to a 1-level (`<= 32 GB`) or 2-level (`<= 64 TB`) `VmtrDir` → `VmtrMap` → 8 KB page tree and an optional `VmtrStream` holding saved VM RAM state.
-- **Crash-safe commits:** Writes allocate fresh blocks (first write per generation), fsync with `F_FULLFSYNC` on macOS, then atomically flip the header slot.
+See **[docs/architecture.md](docs/architecture.md)** for the full system architecture, `.vmtr` v1 copy-on-write container format, boot flow, and `vsock:10810` guest agent protocol.
 
 ---
 
@@ -203,6 +205,8 @@ Sources/
 scripts/
   make-guest.sh     Builds ARM64 Linux 6.12 kernel, initrd (with vsock-nbd + vmtr-agent), and Alpine rootfs
   vmtr_agent.c      Static in-guest daemon for transparent --port forwarding and graceful shutdown
+docs/
+  architecture.md   System architecture, .vmtr v1 CoW format, boot flow, and vsock agent protocol
 examples/
   postgres/         Multi-VM PostgreSQL CoW branching demo (3 simultaneous VMs)
 Tests/

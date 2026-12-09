@@ -168,6 +168,7 @@ func printUsage() -> Never {
            vm-tr exec FILE [--] COMMAND...
            vm-tr cp SRC DST             (LOCAL VM.vmtr:GUEST_PATH or VM.vmtr:GUEST_PATH LOCAL)
            vm-tr status FILE
+           vm-tr ps [DIR] [-a|--all]
            vm-tr mark FILE NAME [--with-ram]
            vm-tr stop FILE
            vm-tr roots FILE
@@ -193,6 +194,84 @@ if args.count >= 2 && args[1] == "mcp" {
         die("could not resolve vm-tr executable path")
     }
     VmtrMCP.run(selfExe: selfExe)
+}
+if args.count >= 2 && (args[1] == "ps" || args[1] == "list") {
+    var dir = "."
+    var showAll = false
+    var i = 2
+    while i < args.count {
+        if args[i] == "-a" || args[i] == "--all" {
+            showAll = true; i += 1
+        } else if !args[i].hasPrefix("-") {
+            dir = args[i]; i += 1
+        } else {
+            die("unknown option \(args[i])")
+        }
+    }
+    let fm = FileManager.default
+    guard let items = try? fm.contentsOfDirectory(atPath: dir) else {
+        die("cannot list directory \(dir)")
+    }
+    let vmtrFiles = items.filter { $0.hasSuffix(".vmtr") }.sorted()
+    var rows: [(String, String, String, String, String)] = []
+    for name in vmtrFiles {
+        let full = (dir == ".") ? name : (dir as NSString).appendingPathComponent(name)
+        var pidStr = "-"
+        var state = "stopped"
+        if let reply = sendControl(full, command: "PING")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           reply.hasPrefix("OK") {
+            state = "running"
+            let detail = reply.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            if detail.hasPrefix("pid=") {
+                pidStr = String(detail.dropFirst(4))
+            }
+        }
+        if !showAll && state != "running" { continue }
+
+        var st = stat()
+        let sizeStr: String
+        if stat(full, &st) == 0 {
+            sizeStr = fmtBytes(UInt64(st.st_blocks) * 512)
+        } else {
+            sizeStr = "?"
+        }
+
+        var headStr = "-"
+        var entsPtr: UnsafeMutablePointer<VmtrRootEnt>?
+        var nroots: UInt32 = 0
+        var headBlk: UInt32 = 0
+        var localErr = [CChar](repeating: 0, count: 256)
+        if vmtr_list_roots(full, &entsPtr, &nroots, &headBlk, &localErr, localErr.count) == 0 {
+            if let ents = entsPtr {
+                for idx in 0..<Int(nroots) {
+                    let e = ents[idx]
+                    if e.blk == headBlk {
+                        var nameCopy = e.name
+                        let m = withUnsafePointer(to: &nameCopy) {
+                            $0.withMemoryRebound(to: CChar.self, capacity: 64) { String(cString: $0) }
+                        }
+                        headStr = m.isEmpty ? "r\(e.gen)" : "r\(e.gen)(\(m))"
+                        break
+                    }
+                }
+            }
+            free(entsPtr)
+        }
+        rows.append((state, pidStr, headStr, sizeStr, full))
+    }
+    if rows.isEmpty {
+        print(showAll ? "no .vmtr files in \(dir)" : "no running VMs in \(dir) (use -a to show stopped)")
+    } else {
+        print("STATE    PID     HEAD            DISK      FILE")
+        for (st, pid, head, sz, path) in rows {
+            let sCol = st.padding(toLength: 8, withPad: " ", startingAt: 0)
+            let pCol = pid.padding(toLength: 7, withPad: " ", startingAt: 0)
+            let hCol = head.padding(toLength: 15, withPad: " ", startingAt: 0)
+            let dCol = sz.padding(toLength: 9, withPad: " ", startingAt: 0)
+            print("\(sCol) \(pCol) \(hCol) \(dCol) \(path)")
+        }
+    }
+    exit(0)
 }
 if args.count < 3 { printUsage() }
 
@@ -494,6 +573,12 @@ case "run":
         default:
             die("unknown option \(args[i])")
         }
+    }
+    if let reply = sendControl(file, command: "PING")?.trimmingCharacters(in: .whitespacesAndNewlines),
+       reply.hasPrefix("OK") {
+        let detail = reply.dropFirst(2).trimmingCharacters(in: .whitespaces)
+        let info = detail.isEmpty ? "" : " (\(detail))"
+        die("\(file) is already running\(info). Use 'vm-tr exec', 'vm-tr stop', or 'vm-tr branch' to run a parallel clone.")
     }
     let resolvedKernel = kernel ?? resolveAsset("vmlinuz", envVar: "VM_TR_KERNEL")
     guard let k = resolvedKernel else {
