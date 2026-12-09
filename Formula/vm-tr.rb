@@ -1,14 +1,14 @@
 class VmTr < Formula
   desc "Single-file copy-on-write Linux VMs on Apple Silicon"
   homepage "https://github.com/swuecho/vm-tr"
-  version "0.1.0"
+  version "0.2.0"
   license "MIT"
 
   depends_on :macos
   depends_on arch: :arm64
 
   url "https://github.com/swuecho/vm-tr/releases/download/v#{version}/vm-tr-v#{version}-darwin-arm64.tar.gz"
-  sha256 "c129997c199bbe999c31edafcc3189be9ccd6c31a4c8ad60441e569cbbf2c021"
+  sha256 "b7beb3d04c21a4934fe1fd691d0dd7709089cd37d0312ff58dfa6a535d22f1e2"
 
   def install
     bin.install "bin/vm-tr"

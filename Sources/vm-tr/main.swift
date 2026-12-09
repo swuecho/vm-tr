@@ -1,7 +1,7 @@
 import Foundation
 import CVMtr
 
-let vmtrVersion = "0.1.0"
+let vmtrVersion = "0.2.0"
 
 func die(_ msg: String) -> Never {
     fputs("vm-tr: \(msg)\n", stderr)
