@@ -176,6 +176,7 @@ func printUsage() -> Never {
            vm-tr drop FILE GEN|MARK
            vm-tr gc FILE
            vm-tr fsck FILE
+           vm-tr mcp
            vm-tr --version
 
     """, stderr)
@@ -186,6 +187,12 @@ let args = CommandLine.arguments
 if args.count >= 2 && (args[1] == "--version" || args[1] == "-V" || args[1] == "version") {
     print("vm-tr \(vmtrVersion)")
     exit(0)
+}
+if args.count >= 2 && args[1] == "mcp" {
+    guard let selfExe = Bundle.main.executableURL?.path else {
+        die("could not resolve vm-tr executable path")
+    }
+    VmtrMCP.run(selfExe: selfExe)
 }
 if args.count < 3 { printUsage() }
 

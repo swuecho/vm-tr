@@ -140,6 +140,23 @@ vm-tr multiverse dev.vmtr --keep-winner winner.vmtr \
 # kept winner #2 -> winner.vmtr (copy-on-write)
 ```
 
+### 6. Built-In MCP Server for AI Coding Agents (`vm-tr mcp`)
+
+`vm-tr` ships a zero-dependency stdio JSON-RPC 2.0 MCP server right inside the binary. Add it to Antigravity, Claude Desktop, Claude Code, or Cursor:
+
+```json
+{
+  "mcpServers": {
+    "vm-tr": {
+      "command": "vm-tr",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposes 10 tools: `vm_init`, `vm_start`, `vm_exec`, `vm_mark`, `vm_branch`, `vm_set_head`, `vm_roots`, `vm_status`, `vm_stop`, and `vm_multiverse` (speculatively fork N parallel isolated Linux VMs and keep only the winning universe).
+
 ---
 
 ## Examples
@@ -167,6 +184,7 @@ vm-tr multiverse dev.vmtr --keep-winner winner.vmtr \
 | `vm-tr drop FILE GEN\|MARK` | Drop a non-head root and reclaim unreferenced space. |
 | `vm-tr gc FILE` | Mark-and-sweep unreachable blocks, punch holes (`F_PUNCHHOLE`), and truncate tail. |
 | `vm-tr fsck FILE` | Verify every root's headers, CRCs, directory/map trees, and block accounting. |
+| `vm-tr mcp` | Start the built-in stdio JSON-RPC 2.0 MCP server (10 VM & multiverse tools for AI agents). |
 
 ---
 
