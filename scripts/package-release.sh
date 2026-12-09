@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-v0.3.0}"
+VERSION="${1:-v0.4.0}"
 ARCH="darwin-arm64"
 PKG="vm-tr-${VERSION}-${ARCH}"
 STAGE="dist/${PKG}"
@@ -34,6 +34,7 @@ else
 fi
 cp vm-tr.entitlements "$STAGE/share/vm-tr/vm-tr.entitlements"
 cp README.md "$STAGE/README.md"
+cp LICENSE "$STAGE/LICENSE"
 
 cat > "$STAGE/install.sh" << 'EOF'
 #!/bin/sh
@@ -49,7 +50,8 @@ cp "$SRC/share/vm-tr/alpine.vmtr" "$PREFIX/share/vm-tr/alpine.vmtr"
 cp "$SRC/share/vm-tr/vm-tr.entitlements" "$PREFIX/share/vm-tr/vm-tr.entitlements"
 chmod +x "$PREFIX/bin/vm-tr"
 
-# Ad-hoc sign with com.apple.security.virtualization after copying
+# Clear macOS Gatekeeper quarantine (if downloaded via browser) and ad-hoc sign with virtualization entitlement
+xattr -dr com.apple.quarantine "$PREFIX/bin/vm-tr" 2>/dev/null || true
 codesign --force --sign - --entitlements "$PREFIX/share/vm-tr/vm-tr.entitlements" "$PREFIX/bin/vm-tr" >/dev/null 2>&1
 
 echo "Installed vm-tr to $PREFIX/bin/vm-tr"

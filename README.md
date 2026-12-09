@@ -50,8 +50,8 @@ examples/postgres/build-pg-image.sh`
 Download the latest Apple Silicon release tarball (includes `vm-tr` + prebuilt Linux 6.12 `vmlinuz`, `initrd.img`, and `alpine.vmtr` template):
 
 ```bash
-tar -xzf vm-tr-v0.3.0-darwin-arm64.tar.gz
-./vm-tr-v0.3.0-darwin-arm64/install.sh   # installs to ~/.local (override with PREFIX=/usr/local)
+tar -xzf vm-tr-v0.4.0-darwin-arm64.tar.gz
+./vm-tr-v0.4.0-darwin-arm64/install.sh   # installs to ~/.local (override with PREFIX=/usr/local)
 ```
 
 Then boot a fresh Alpine Linux VM or pull any ARM64 OCI image (zero Docker):
