@@ -164,9 +164,9 @@ func printUsage() -> Never {
     usage: vm-tr init FILE [--size SIZE | --alpine]
            vm-tr import RAW.img FILE
            vm-tr export FILE RAW.img [GEN|MARK]
-           vm-tr run FILE [--kernel VMLINUZ] [--initrd INITRD] [--cpus N] [--memory MB] [--port HOST:GUEST]... [--headless] [--cmdline STR] [--restore-state]
+           vm-tr run FILE [--kernel VMLINUZ] [--initrd INITRD] [--cpus N] [--memory MB] [--port HOST:GUEST]... [--mount HOST:GUEST[:ro]]... [--headless] [--cmdline STR] [--restore-state]
            vm-tr exec FILE [--] COMMAND...
-           vm-tr multiverse FILE [--keep-winner DST] [--cpus N] [--memory MB] (-c CMD)... [-- CMD1 CMD2 ...]
+           vm-tr cp SRC DST             (LOCAL VM.vmtr:GUEST_PATH or VM.vmtr:GUEST_PATH LOCAL)
            vm-tr status FILE
            vm-tr mark FILE NAME [--with-ram]
            vm-tr stop FILE
@@ -402,172 +402,38 @@ case "exec":
     }
     exit(code)
 
-case "multiverse":
-    let baseFile = args[2]
-    var keepWinner: String?
-    var cpus = 2
-    var memoryMB: UInt64 = 512
-    var kernelOpt: String?
-    var initrdOpt: String?
-    var cmds: [String] = []
-    var i = 3
-    while i < args.count {
-        switch args[i] {
-        case "--keep-winner":
-            guard i + 1 < args.count else { die("--keep-winner needs a destination path") }
-            keepWinner = args[i + 1]; i += 2
-        case "--cpus":
-            guard i + 1 < args.count, let v = Int(args[i + 1]) else { die("--cpus needs an int") }
-            cpus = v; i += 2
-        case "--memory":
-            guard i + 1 < args.count, let v = UInt64(args[i + 1]) else { die("--memory needs MB") }
-            memoryMB = v; i += 2
-        case "--kernel":
-            guard i + 1 < args.count else { die("--kernel needs a path") }
-            kernelOpt = args[i + 1]; i += 2
-        case "--initrd":
-            guard i + 1 < args.count else { die("--initrd needs a path") }
-            initrdOpt = args[i + 1]; i += 2
-        case "-c", "--cmd":
-            guard i + 1 < args.count else { die("-c needs a command") }
-            cmds.append(args[i + 1]); i += 2
-        case "--":
-            i += 1
-            while i < args.count {
-                cmds.append(args[i]); i += 1
-            }
-        default:
-            die("unknown option \(args[i]) (pass commands with -c CMD or after --)")
+case "cp":
+    if args.count < 4 { die("usage: vm-tr cp LOCAL VM.vmtr:GUEST_PATH  |  vm-tr cp VM.vmtr:GUEST_PATH LOCAL") }
+    let srcArg = args[2]
+    let dstArg = args[3]
+    let srcHasColon = srcArg.contains(":")
+    let dstHasColon = dstArg.contains(":")
+    guard srcHasColon != dstHasColon else {
+        die("exactly one of SRC or DST must be VM.vmtr:GUEST_PATH")
+    }
+    if dstHasColon {
+        let parts = dstArg.split(separator: ":", maxSplits: 1).map(String.init)
+        let vmFile = parts[0]
+        let guestPath = parts[1]
+        let absHost = URL(fileURLWithPath: srcArg).standardizedFileURL.path
+        guard let reply = sendControl(vmFile, command: "PUT \(guestPath)\t\(absHost)") else {
+            die("\(vmFile) is not running")
         }
-    }
-    if cmds.isEmpty {
-        die("usage: vm-tr multiverse FILE [--keep-winner DST] (-c CMD)... [-- CMD1 CMD2 ...]")
-    }
-    if let dst = keepWinner, FileManager.default.fileExists(atPath: dst) {
-        die("\(dst): already exists")
-    }
-    guard let selfExe = Bundle.main.executableURL?.path else {
-        die("could not resolve vm-tr executable path")
-    }
-
-    let tmpDir = "/tmp/vmtr-mv-\(getpid())"
-    try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
-
-    struct BranchResult {
-        var index: Int
-        var path: String
-        var command: String
-        var exitCode: Int32
-        var elapsedSec: Double
-        var output: String
-    }
-
-    var results = [BranchResult](repeating: BranchResult(index: 0, path: "", command: "", exitCode: -1, elapsedSec: 0, output: ""), count: cmds.count)
-    let resLock = NSLock()
-    let group = DispatchGroup()
-    let wallStart = Date()
-
-    print("vm-tr multiverse: forking \(cmds.count) CoW Linux VMs from \(baseFile)...")
-
-    for idx in 0..<cmds.count {
-        group.enter()
-        let cmdStr = cmds[idx]
-        let bPath = "\(tmpDir)/branch-\(idx + 1).vmtr"
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { group.leave() }
-            let t0 = Date()
-            var localErr = [CChar](repeating: 0, count: 256)
-            var cow: Int32 = 0
-            if vmtr_branch(baseFile, bPath, nil, &cow, &localErr, localErr.count) != 0 {
-                let msg = String(cString: localErr)
-                resLock.lock()
-                results[idx] = BranchResult(index: idx + 1, path: bPath, command: cmdStr, exitCode: 127, elapsedSec: Date().timeIntervalSince(t0), output: "branch error: \(msg)")
-                resLock.unlock()
-                return
-            }
-
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: selfExe)
-            var pArgs = ["run", bPath, "--headless", "--cpus", "\(cpus)", "--memory", "\(memoryMB)"]
-            if let k = kernelOpt { pArgs += ["--kernel", k] }
-            if let r = initrdOpt { pArgs += ["--initrd", r] }
-            proc.arguments = pArgs
-            proc.standardInput = FileHandle.nullDevice
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-
-            do {
-                try proc.run()
-            } catch {
-                resLock.lock()
-                results[idx] = BranchResult(index: idx + 1, path: bPath, command: cmdStr, exitCode: 127, elapsedSec: Date().timeIntervalSince(t0), output: "spawn error: \(error.localizedDescription)")
-                resLock.unlock()
-                return
-            }
-
-            // Wait until guest rootfs + vmtr-agent are ready (exec true == 0)
-            var ready = false
-            for _ in 0..<200 {
-                if !proc.isRunning { break }
-                if let (rc, _) = execControl(bPath, command: "test -f /etc/hostname", streamToStdout: false), rc == 0 {
-                    ready = true
-                    break
-                }
-                usleep(50_000)
-            }
-
-            var code: Int32 = 127
-            var outStr = "VM failed to become ready"
-            if ready, let (rc, outData) = execControl(bPath, command: cmdStr, streamToStdout: false) {
-                code = rc
-                outStr = String(data: outData, encoding: .utf8) ?? ""
-            }
-
-            _ = sendControl(bPath, command: "STOP")
-            proc.waitUntilExit()
-
-            let elapsed = Date().timeIntervalSince(t0)
-            resLock.lock()
-            results[idx] = BranchResult(index: idx + 1, path: bPath, command: cmdStr, exitCode: code, elapsedSec: elapsed, output: outStr)
-            resLock.unlock()
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        print(trimmed)
+        if !trimmed.hasPrefix("OK") { exit(1) }
+    } else {
+        let parts = srcArg.split(separator: ":", maxSplits: 1).map(String.init)
+        let vmFile = parts[0]
+        let guestPath = parts[1]
+        let absHost = URL(fileURLWithPath: dstArg).standardizedFileURL.path
+        guard let reply = sendControl(vmFile, command: "GET \(guestPath)\t\(absHost)") else {
+            die("\(vmFile) is not running")
         }
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        print(trimmed)
+        if !trimmed.hasPrefix("OK") { exit(1) }
     }
-
-    group.wait()
-    let wallElapsed = Date().timeIntervalSince(wallStart)
-
-    let winnerIdx = results.firstIndex(where: { $0.exitCode == 0 })
-    print("")
-    print("BRANCH   EXIT  TIME    RESULT")
-    for (idx, r) in results.enumerated() {
-        let bCol = "#\(r.index)".padding(toLength: 8, withPad: " ", startingAt: 0)
-        let eCol = "\(r.exitCode)".padding(toLength: 5, withPad: " ", startingAt: 0)
-        let tCol = String(format: "%.2fs", r.elapsedSec).padding(toLength: 7, withPad: " ", startingAt: 0)
-        let firstLine = r.output
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(separator: "\n", maxSplits: 1)
-            .first.map(String.init) ?? ""
-        let tag = (winnerIdx == idx) ? "  [WINNER]" : ""
-        print("\(bCol) \(eCol) \(tCol) \(firstLine)\(tag)")
-    }
-    print(String(format: "\ncompleted %d isolated VMs in %.2fs wall time", results.count, wallElapsed))
-
-    if let dst = keepWinner {
-        if let wIdx = winnerIdx {
-            let w = results[wIdx]
-            var cow: Int32 = 0
-            if vmtr_branch(w.path, dst, nil, &cow, &errBuf, errBuf.count) != 0 {
-                die(String(cString: errBuf))
-            }
-            print("kept winner #\(w.index) -> \(dst) (\(cow != 0 ? "copy-on-write" : "copied"))")
-        } else {
-            fputs("vm-tr multiverse: no branch exited 0; \(dst) not created\n", stderr)
-        }
-    }
-
-    exit(winnerIdx != nil ? 0 : 1)
 
 case "run":
     let file = args[2]
@@ -579,6 +445,7 @@ case "run":
     var restoreState = false
     var headless = false
     var portForwards: [PortForward] = []
+    var mounts: [DirectoryMount] = []
     var i = 3
     while i < args.count {
         switch args[i] {
@@ -605,6 +472,21 @@ case "run":
             }
             portForwards.append(PortForward(hostPort: hp, guestPort: gp))
             i += 2
+        case "--mount", "-v":
+            guard i + 1 < args.count else { die("--mount needs HOST_DIR:GUEST_PATH[:ro]") }
+            let parts = args[i + 1].split(separator: ":").map(String.init)
+            guard parts.count == 2 || (parts.count == 3 && (parts[2] == "ro" || parts[2] == "rw")) else {
+                die("invalid --mount '\(args[i + 1])' (expected HOST_DIR:GUEST_PATH[:ro])")
+            }
+            let absHost = URL(fileURLWithPath: parts[0]).standardizedFileURL.path
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: absHost, isDirectory: &isDir), isDir.boolValue else {
+                die("--mount host directory does not exist: \(absHost)")
+            }
+            let guestPath = parts[1].hasPrefix("/") ? parts[1] : "/\(parts[1])"
+            let ro = (parts.count == 3 && parts[2] == "ro")
+            mounts.append(DirectoryMount(hostPath: absHost, guestPath: guestPath, readOnly: ro, tag: "vmtr\(mounts.count)"))
+            i += 2
         case "--headless":
             headless = true; i += 1
         case "--restore-state":
@@ -628,7 +510,8 @@ case "run":
         nbdPort: UInt32(VMTR_NBD_DEFAULT_PORT),
         restoreState: restoreState,
         headless: headless,
-        portForwards: portForwards
+        portForwards: portForwards,
+        mounts: mounts
     )
     do {
         let runner = try VTRunner(cfg: cfg)

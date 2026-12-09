@@ -119,6 +119,11 @@ enum VmtrMCP {
                             "type": "array",
                             "items": ["type": "string"],
                             "description": "Optional HOST:GUEST port forwards (e.g. ['5433:5432'])"
+                        ],
+                        "mounts": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "Optional VirtioFS host directory mounts (HOST_DIR:GUEST_PATH[:ro], e.g. ['/path/to/repo:/work:ro'])"
                         ]
                     ],
                     "required": ["file"]
@@ -134,6 +139,20 @@ enum VmtrMCP {
                         "command": ["type": "string", "description": "Shell command to run via /bin/sh -c inside the guest"]
                     ],
                     "required": ["file", "command"]
+                ]
+            ],
+            [
+                "name": "vm_cp",
+                "description": "Copy a file between the macOS host and a running .vmtr Linux VM over vsock (zero SSH).",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "file": ["type": "string", "description": "Path to running .vmtr file"],
+                        "direction": ["type": "string", "enum": ["to_guest", "from_guest"], "description": "'to_guest' copies host_path -> guest_path; 'from_guest' copies guest_path -> host_path"],
+                        "host_path": ["type": "string", "description": "File path on macOS host"],
+                        "guest_path": ["type": "string", "description": "File path inside Linux guest"]
+                    ],
+                    "required": ["file", "direction", "host_path", "guest_path"]
                 ]
             ],
             [
@@ -206,25 +225,6 @@ enum VmtrMCP {
                     ],
                     "required": ["file"]
                 ]
-            ],
-            [
-                "name": "vm_multiverse",
-                "description": "Speculatively fork N isolated CoW Linux VMs in parallel from a base .vmtr, execute N competing shell commands simultaneously, return all exit codes and outputs, and optionally CoW-promote the first passing (exit 0) universe to keep_winner.",
-                "inputSchema": [
-                    "type": "object",
-                    "properties": [
-                        "file": ["type": "string", "description": "Base .vmtr file to fork from"],
-                        "commands": [
-                            "type": "array",
-                            "items": ["type": "string"],
-                            "description": "List of competing shell commands to execute in parallel isolated VMs"
-                        ],
-                        "keep_winner": ["type": "string", "description": "Optional destination .vmtr path for the first branch exiting 0"],
-                        "cpus": ["type": "integer", "description": "vCPUs per branch VM (default: 2)"],
-                        "memory_mb": ["type": "integer", "description": "Memory MB per branch VM (default: 512)"]
-                    ],
-                    "required": ["file", "commands"]
-                ]
             ]
         ]
     }
@@ -270,9 +270,11 @@ enum VmtrMCP {
             let cpus = (args["cpus"] as? Int) ?? 2
             let mem = (args["memory_mb"] as? Int) ?? 512
             let ports = (args["ports"] as? [String]) ?? []
+            let mounts = (args["mounts"] as? [String]) ?? []
 
             var cliArgs = ["run", file, "--headless", "--cpus", "\(cpus)", "--memory", "\(mem)"]
             for p in ports { cliArgs += ["--port", p] }
+            for m in mounts { cliArgs += ["--mount", m] }
 
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: selfExe)
@@ -309,6 +311,24 @@ enum VmtrMCP {
             let output = String(data: data, encoding: .utf8) ?? ""
             let summary = "exit_code: \(code)\n\(output)"
             return (summary.trimmingCharacters(in: .whitespacesAndNewlines), code != 0)
+
+        case "vm_cp":
+            guard let file = args["file"] as? String,
+                  let dir = args["direction"] as? String,
+                  let hostPath = args["host_path"] as? String,
+                  let guestPath = args["guest_path"] as? String else {
+                return ("missing 'file', 'direction', 'host_path', or 'guest_path'", true)
+            }
+            let cliArgs: [String]
+            if dir == "to_guest" {
+                cliArgs = ["cp", hostPath, "\(file):\(guestPath)"]
+            } else if dir == "from_guest" {
+                cliArgs = ["cp", "\(file):\(guestPath)", hostPath]
+            } else {
+                return ("invalid direction '\(dir)' (expected 'to_guest' or 'from_guest')", true)
+            }
+            let (rc, out) = runSubcommand(selfExe, cliArgs)
+            return (out, rc != 0)
 
         case "vm_mark":
             guard let file = args["file"] as? String,
@@ -359,22 +379,6 @@ enum VmtrMCP {
                 usleep(50_000)
             }
             return (out.isEmpty ? "stopped \(file)" : out, false)
-
-        case "vm_multiverse":
-            guard let file = args["file"] as? String,
-                  let commands = args["commands"] as? [String],
-                  !commands.isEmpty else {
-                return ("missing 'file' or non-empty 'commands'", true)
-            }
-            let cpus = (args["cpus"] as? Int) ?? 2
-            let mem = (args["memory_mb"] as? Int) ?? 512
-            var cliArgs = ["multiverse", file, "--cpus", "\(cpus)", "--memory", "\(mem)"]
-            if let dst = args["keep_winner"] as? String, !dst.isEmpty {
-                cliArgs += ["--keep-winner", dst]
-            }
-            for c in commands { cliArgs += ["-c", c] }
-            let (rc, out) = runSubcommand(selfExe, cliArgs)
-            return (out, rc != 0)
 
         default:
             return ("unknown tool: \(name)", true)

@@ -8,8 +8,8 @@
 - **Instant copy-on-write branching:** Clone a VM into independent branches in milliseconds (`vm-tr branch`, using APFS `clonefile()`).
 - **Built-in time travel:** Take named snapshots (`vm-tr mark`), rewind to any earlier root (`vm-tr set-head`), and keep newer roots intact.
 - **No 2-VM cap:** Apple's 2-VM limit applies only to macOS guests; Linux guests have no framework limit (run 10–20+ headless VMs concurrently).
-- **Transparent port forwarding, zero-SSH exec, & clean shutdown:** A tiny static `vmtr-agent` baked into `initrd.img` handles `--port HOST:GUEST` forwarding, `vm-tr exec` over `vsock` (with exact exit codes), and graceful `vm-tr stop`—zero extra binaries required inside your guest rootfs.
-- **Speculative multiverse execution (`vm-tr multiverse`):** Fork N isolated Linux VMs in parallel (~1 ms CoW clone), run competing commands or AI-agent trajectories simultaneously, and keep only the winning universe's `.vmtr` disk.
+- **Transparent port forwarding, zero-SSH `exec`/`cp`, & fast shutdown:** A tiny static `vmtr-agent` baked into `initrd.img` handles `--port HOST:GUEST` forwarding, `vm-tr exec` / `vm-tr cp` over `vsock`, and fast graceful `vm-tr stop`—zero extra binaries required inside your guest rootfs.
+- **Host directory sharing (`--mount`):** Share any macOS directory into the guest via Apple's native VirtioFS (`--mount ./repo:/work` or `:ro`), auto-mounted before `/sbin/init`.
 - **Zero lock-in:** Import any raw ext4 disk image (`vm-tr import`) and export any root back to raw (`vm-tr export`).
 
 ---
@@ -121,23 +121,18 @@ $BIN run guest/app.vmtr \
   --port 5433:5432 --port 8080:80
 ```
 
-### 5. Zero-SSH `exec` & Parallel CoW `multiverse`
+### 5. Zero-SSH `exec`, `cp`, and VirtioFS `--mount`
 
-Run any command inside a running VM over `vsock` (no SSH daemon or keys needed):
-
-```bash
-vm-tr exec dev.vmtr -- uname -a
-```
-
-Or fork **N isolated Linux VMs in parallel**, run competing commands/strategies simultaneously, and keep only the winning universe's disk state (`--keep-winner`):
+Run commands, copy files over `vsock`, or mount host directories via VirtioFS (zero SSH):
 
 ```bash
-vm-tr multiverse dev.vmtr --keep-winner winner.vmtr \
-  -c "echo 'try A: reckless' && rm -f /etc/hostname && exit 1" \
-  -c "echo 'try B: clean fix' && echo FIXED > /root/solution.txt && sync" \
-  -c "echo 'try C: wrong path' && exit 2"
-# completed 3 isolated VMs in ~2.7s wall time
-# kept winner #2 -> winner.vmtr (copy-on-write)
+# Boot headless with a host directory mounted at /work
+vm-tr run dev.vmtr --headless --mount "$PWD:/work:ro"
+
+# Run commands and copy files in/out over vsock
+vm-tr exec dev.vmtr -- ls -la /work
+vm-tr cp ./script.sh dev.vmtr:/root/script.sh
+vm-tr cp dev.vmtr:/root/output.txt ./output.txt
 ```
 
 ### 6. Built-In MCP Server for AI Coding Agents (`vm-tr mcp`)
@@ -155,7 +150,7 @@ vm-tr multiverse dev.vmtr --keep-winner winner.vmtr \
 }
 ```
 
-Exposes 10 tools: `vm_init`, `vm_start`, `vm_exec`, `vm_mark`, `vm_branch`, `vm_set_head`, `vm_roots`, `vm_status`, `vm_stop`, and `vm_multiverse` (speculatively fork N parallel isolated Linux VMs and keep only the winning universe).
+Exposes 10 composable primitives: `vm_init`, `vm_start` (with `--port` and `--mount`), `vm_exec`, `vm_cp`, `vm_mark`, `vm_branch`, `vm_set_head`, `vm_roots`, `vm_status`, and `vm_stop`.
 
 ---
 
@@ -172,9 +167,9 @@ Exposes 10 tools: `vm_init`, `vm_start`, `vm_exec`, `vm_mark`, `vm_branch`, `vm_
 | `vm-tr init FILE [--size SIZE \| --alpine]` | Create a new empty sparse `.vmtr` disk image (`4G` default) or CoW-clone the bundled Alpine template. |
 | `vm-tr import RAW.img FILE` | Pack a raw disk image into `.vmtr` (skips zero blocks, marks `imported`). |
 | `vm-tr export FILE RAW.img [GEN\|MARK]` | Export the head root (or a specific generation/mark) to a sparse raw image. |
-| `vm-tr run FILE [OPTIONS]` | Boot the VM (auto-discovers bundled `--kernel`/`--initrd`; supports `--cpus`, `--memory`, `--port H:G`, `--headless`, `--cmdline`, `--restore-state`). |
+| `vm-tr run FILE [OPTIONS]` | Boot the VM (auto-discovers bundled `--kernel`/`--initrd`; supports `--cpus`, `--memory`, `--port H:G`, `--mount HOST:GUEST[:ro]`, `--headless`, `--cmdline`, `--restore-state`). |
 | `vm-tr exec FILE [--] CMD...` | Execute a command inside a running VM over `vsock` (streams output and propagates exit code, zero SSH). |
-| `vm-tr multiverse FILE [OPTIONS] (-c CMD)...` | Fork N parallel CoW VMs, run competing commands simultaneously, print scoreboard, and optionally `--keep-winner DST`. |
+| `vm-tr cp SRC DST` | Copy a file between host and running VM over `vsock` (`LOCAL VM.vmtr:GUEST` or `VM.vmtr:GUEST LOCAL`). |
 | `vm-tr status FILE` | Show running/stopped state (and PID), head root/mark, root count, and on-disk vs. apparent size. |
 | `vm-tr mark FILE NAME [--with-ram]` | Commit a named immutable root (live via control socket if running, or offline). |
 | `vm-tr stop FILE` | Gracefully shut down a running VM and commit a final root. |
@@ -184,7 +179,7 @@ Exposes 10 tools: `vm_init`, `vm_start`, `vm_exec`, `vm_mark`, `vm_branch`, `vm_
 | `vm-tr drop FILE GEN\|MARK` | Drop a non-head root and reclaim unreferenced space. |
 | `vm-tr gc FILE` | Mark-and-sweep unreachable blocks, punch holes (`F_PUNCHHOLE`), and truncate tail. |
 | `vm-tr fsck FILE` | Verify every root's headers, CRCs, directory/map trees, and block accounting. |
-| `vm-tr mcp` | Start the built-in stdio JSON-RPC 2.0 MCP server (10 VM & multiverse tools for AI agents). |
+| `vm-tr mcp` | Start the built-in stdio JSON-RPC 2.0 MCP server (10 composable VM tools for AI agents). |
 
 ---
 

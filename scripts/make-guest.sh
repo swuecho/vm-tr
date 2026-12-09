@@ -189,7 +189,7 @@ done
 
 # Copy kernel modules needed for vsock + nbd + ext4 + virtio
 cp /lib/modules/$KVER/modules.* "$IR/lib/modules/$KVER/" 2>/dev/null || true
-for sub in kernel/drivers/block/nbd* kernel/net/vmw_vsock kernel/drivers/virtio kernel/drivers/char/virtio_console* kernel/fs/ext4 kernel/fs/jbd2 kernel/fs/mbcache* kernel/lib/crc* kernel/crypto/crc*; do
+for sub in kernel/drivers/block/nbd* kernel/net/vmw_vsock kernel/drivers/virtio kernel/drivers/char/virtio_console* kernel/fs/ext4 kernel/fs/jbd2 kernel/fs/mbcache* kernel/fs/fuse kernel/lib/crc* kernel/crypto/crc*; do
   for p in /lib/modules/$KVER/$sub; do
     if [ -e "$p" ]; then
       rel=${p#/lib/modules/$KVER/}
@@ -212,11 +212,23 @@ modprobe vmw_vsock_virtio_transport 2>/dev/null || true
 modprobe nbd max_part=8
 modprobe crc32c_generic 2>/dev/null || true
 modprobe ext4 2>/dev/null || true
+modprobe virtiofs 2>/dev/null || true
 
 /sbin/vmtr-agent
 /sbin/vsock-nbd /dev/nbd0 10809
 while [ "$(cat /sys/block/nbd0/size 2>/dev/null)" = "0" ]; do sleep 0.05; done
 mount -t ext4 /dev/nbd0 /newroot
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    vmtr.mount=*)
+      spec="${arg#vmtr.mount=}"
+      tag="${spec%%:*}"
+      gpath="${spec#*:}"
+      mkdir -p "/newroot$gpath"
+      mount -t virtiofs "$tag" "/newroot$gpath" || echo "[init] virtiofs mount failed: $tag -> $gpath"
+      ;;
+  esac
+done
 exec switch_root /newroot /sbin/init
 EOF
 chmod +x "$IR/init"

@@ -10,10 +10,16 @@
  *   [0x04, 0x00, len_hi,  len_lo]  -> exec shell command inside guest rootfs:
  *                                     host sends `len` bytes of cmd, agent replies 0x00,
  *                                     streams [0x01, hi, lo] + bytes, then [0x00, code, 0x00].
+ *   [0x05, 0x00, plen_hi, plen_lo] -> write file into guest rootfs:
+ *                                     host sends `plen` path + 8-byte BE size + bytes; reply 0x00/0x01.
+ *   [0x06, 0x00, plen_hi, plen_lo] -> read file from guest rootfs:
+ *                                     host sends `plen` path; reply 0x00 + 8-byte BE size + bytes, or 0x01.
  */
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -28,6 +34,7 @@
 #include <sys/ioctl.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <linux/vm_sockets.h>
 #include <unistd.h>
@@ -37,6 +44,8 @@
 #define CMD_SHUTDOWN		0x02u
 #define CMD_PING			0x03u
 #define CMD_EXEC			0x04u
+#define CMD_WRITE_FILE		0x05u
+#define CMD_READ_FILE		0x06u
 
 #define MAX_ACTIVE_CONNS	256
 #define BUF_SZ				32768
@@ -398,6 +407,286 @@ handle_exec(int vfd, uint16_t cmd_len)
 	(void) write_exact(vfd, end_frame, 3);
 }
 
+static uint64_t
+get_be64(const uint8_t *p)
+{
+	uint64_t	v = 0;
+
+	for (int i = 0; i < 8; i++)
+		v = (v << 8) | p[i];
+	return v;
+}
+
+static void
+put_be64(uint8_t *p, uint64_t v)
+{
+	for (int i = 7; i >= 0; i--)
+	{
+		p[i] = (uint8_t) (v & 0xff);
+		v >>= 8;
+	}
+}
+
+/* Returns 1 if any user process besides PID 1, vsock-nbd, and vmtr-agent is alive. */
+static int
+has_other_user_procs(void)
+{
+	DIR		   *d = opendir("/proc");
+	struct dirent *de;
+	pid_t		self = getpid();
+	int			found = 0;
+
+	if (!d)
+		return 0;
+	while ((de = readdir(d)) != NULL)
+	{
+		if (de->d_name[0] < '1' || de->d_name[0] > '9')
+			continue;
+		pid_t		pid = (pid_t) atoi(de->d_name);
+
+		if (pid <= 1 || pid == self)
+			continue;
+		char		path[64];
+		char		buf[128];
+
+		snprintf(path, sizeof(path), "/proc/%d/cmdline", (int) pid);
+		int			fd = open(path, O_RDONLY);
+
+		if (fd < 0)
+			continue;
+		ssize_t		n = read(fd, buf, sizeof(buf) - 1);
+
+		close(fd);
+		if (n <= 0)
+			continue; /* kernel thread */
+		buf[n] = '\0';
+		if (strstr(buf, "vsock-nbd") || strstr(buf, "vmtr-agent") ||
+			strcmp(buf, "/bin/sh") == 0 || strcmp(buf, "sh") == 0)
+			continue;
+		found = 1;
+		break;
+	}
+	closedir(d);
+	return found;
+}
+
+static void
+mkdir_parents(const char *path)
+{
+	char		tmp[PATH_MAX];
+	size_t		len = strlen(path);
+
+	if (len == 0 || len >= sizeof(tmp))
+		return;
+	memcpy(tmp, path, len + 1);
+	for (char *p = tmp + 1; *p; p++)
+	{
+		if (*p == '/')
+		{
+			*p = '\0';
+			(void) mkdir(tmp, 0755);
+			*p = '/';
+		}
+	}
+}
+
+static void
+handle_write_file(int vfd, uint16_t path_len)
+{
+	uint8_t		status = 0x01;
+	uint8_t		szbuf[8];
+	char	   *path;
+
+	if (path_len == 0 || path_len >= PATH_MAX)
+	{
+		(void) write_exact(vfd, &status, 1);
+		return;
+	}
+	path = malloc((size_t) path_len + 1);
+	if (!path)
+	{
+		(void) write_exact(vfd, &status, 1);
+		return;
+	}
+	if (read_exact(vfd, path, path_len) < 0 || read_exact(vfd, szbuf, 8) < 0)
+	{
+		free(path);
+		return;
+	}
+	path[path_len] = '\0';
+	uint64_t	file_size = get_be64(szbuf);
+
+	int			pfd[2];
+
+	if (pipe(pfd) < 0)
+	{
+		free(path);
+		(void) write_exact(vfd, &status, 1);
+		return;
+	}
+	pid_t		pid = fork();
+
+	if (pid < 0)
+	{
+		close(pfd[0]);
+		close(pfd[1]);
+		free(path);
+		(void) write_exact(vfd, &status, 1);
+		return;
+	}
+	if (pid == 0)
+	{
+		close(vfd);
+		close(pfd[1]);
+		if (chroot("/proc/1/root") == 0)
+			(void) chdir("/");
+		mkdir_parents(path);
+		int			ofd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+		if (ofd < 0)
+			_exit(1);
+		uint8_t		buf[32768];
+		ssize_t		r;
+
+		while ((r = read(pfd[0], buf, sizeof(buf))) > 0)
+		{
+			if (write_exact(ofd, buf, (size_t) r) < 0)
+			{
+				close(ofd);
+				_exit(1);
+			}
+		}
+		fsync(ofd);
+		close(ofd);
+		close(pfd[0]);
+		_exit(0);
+	}
+	close(pfd[0]);
+	free(path);
+
+	uint8_t		buf[32768];
+	uint64_t	rem = file_size;
+	int			io_ok = 1;
+
+	while (rem > 0)
+	{
+		size_t		chunk = rem > sizeof(buf) ? sizeof(buf) : (size_t) rem;
+
+		if (read_exact(vfd, buf, chunk) < 0 || write_exact(pfd[1], buf, chunk) < 0)
+		{
+			io_ok = 0;
+			break;
+		}
+		rem -= chunk;
+	}
+	close(pfd[1]);
+
+	int			st = 0;
+
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+	if (io_ok && WIFEXITED(st) && WEXITSTATUS(st) == 0)
+		status = 0x00;
+	(void) write_exact(vfd, &status, 1);
+}
+
+static void
+handle_read_file(int vfd, uint16_t path_len)
+{
+	uint8_t		status = 0x01;
+	char	   *path;
+
+	if (path_len == 0 || path_len >= PATH_MAX)
+	{
+		(void) write_exact(vfd, &status, 1);
+		return;
+	}
+	path = malloc((size_t) path_len + 1);
+	if (!path)
+	{
+		(void) write_exact(vfd, &status, 1);
+		return;
+	}
+	if (read_exact(vfd, path, path_len) < 0)
+	{
+		free(path);
+		return;
+	}
+	path[path_len] = '\0';
+
+	int			pfd[2];
+
+	if (pipe(pfd) < 0)
+	{
+		free(path);
+		(void) write_exact(vfd, &status, 1);
+		return;
+	}
+	pid_t		pid = fork();
+
+	if (pid < 0)
+	{
+		close(pfd[0]);
+		close(pfd[1]);
+		free(path);
+		(void) write_exact(vfd, &status, 1);
+		return;
+	}
+	if (pid == 0)
+	{
+		close(vfd);
+		close(pfd[0]);
+		if (chroot("/proc/1/root") == 0)
+			(void) chdir("/");
+		int			ifd = open(path, O_RDONLY);
+		struct stat sb;
+
+		if (ifd < 0 || fstat(ifd, &sb) < 0 || !S_ISREG(sb.st_mode))
+		{
+			uint8_t		err = 0x01;
+
+			(void) write_exact(pfd[1], &err, 1);
+			if (ifd >= 0)
+				close(ifd);
+			_exit(1);
+		}
+		uint8_t		hdr[9];
+
+		hdr[0] = 0x00;
+		put_be64(hdr + 1, (uint64_t) sb.st_size);
+		if (write_exact(pfd[1], hdr, 9) == 0)
+		{
+			uint8_t		buf[32768];
+			ssize_t		r;
+
+			while ((r = read(ifd, buf, sizeof(buf))) > 0)
+			{
+				if (write_exact(pfd[1], buf, (size_t) r) < 0)
+					break;
+			}
+		}
+		close(ifd);
+		close(pfd[1]);
+		_exit(0);
+	}
+	close(pfd[1]);
+	free(path);
+
+	uint8_t		buf[32768];
+	ssize_t		r;
+
+	while ((r = read(pfd[0], buf, sizeof(buf))) > 0)
+	{
+		if (write_exact(vfd, buf, (size_t) r) < 0)
+			break;
+	}
+	close(pfd[0]);
+	int			st = 0;
+
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+}
+
 static void *
 handle_client(void *arg)
 {
@@ -419,9 +708,14 @@ handle_client(void *arg)
 		(void) write(vfd, &status, 1);
 		close(vfd);
 		atomic_fetch_sub(&active_conns, 1);
-		/* Ask PID 1 to stop cleanly, then sync & power off if still alive. */
+		/* Ask PID 1 to stop cleanly, wait only while other user processes drain (up to 2s), then sync & poweroff. */
 		(void) kill(1, SIGTERM);
-		sleep(2);
+		for (int i = 0; i < 40; i++)
+		{
+			usleep(50000);
+			if (!has_other_user_procs())
+				break;
+		}
 		sync();
 		(void) reboot(RB_POWER_OFF);
 		return NULL;
@@ -452,6 +746,18 @@ handle_client(void *arg)
 		uint16_t	cmd_len = (uint16_t) (((uint16_t) hdr[2] << 8) | hdr[3]);
 
 		handle_exec(vfd, cmd_len);
+	}
+	else if (hdr[0] == CMD_WRITE_FILE)
+	{
+		uint16_t	plen = (uint16_t) (((uint16_t) hdr[2] << 8) | hdr[3]);
+
+		handle_write_file(vfd, plen);
+	}
+	else if (hdr[0] == CMD_READ_FILE)
+	{
+		uint16_t	plen = (uint16_t) (((uint16_t) hdr[2] << 8) | hdr[3]);
+
+		handle_read_file(vfd, plen);
 	}
 	else
 	{

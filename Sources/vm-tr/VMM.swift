@@ -7,6 +7,13 @@ struct PortForward {
     let guestPort: UInt32
 }
 
+struct DirectoryMount {
+    let hostPath: String
+    let guestPath: String
+    let readOnly: Bool
+    let tag: String
+}
+
 struct VMRunConfig {
     let vmtrPath: String
     let kernelPath: String
@@ -18,6 +25,7 @@ struct VMRunConfig {
     let restoreState: Bool
     let headless: Bool
     let portForwards: [PortForward]
+    let mounts: [DirectoryMount]
 }
 
 /// Bridges incoming vsock connections on `nbdPort` to `vmtr_nbd_serve`.
@@ -63,6 +71,8 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
     private var origTermios = termios()
     private var rawModeEnabled = false
     private var cleanedUp = false
+    private var stopping = false
+    private var signalSources: [DispatchSourceSignal] = []
 
     init(cfg: VMRunConfig) throws {
         self.cfg = cfg
@@ -124,8 +134,22 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         if let initrd = cfg.initrdPath {
             boot.initialRamdiskURL = URL(fileURLWithPath: initrd)
         }
-        boot.commandLine = cfg.cmdline
+        var fullCmdline = cfg.cmdline
+        var fsDevices: [VZDirectorySharingDeviceConfiguration] = []
+        for m in cfg.mounts {
+            let share = VZSingleDirectoryShare(
+                directory: VZSharedDirectory(url: URL(fileURLWithPath: m.hostPath), readOnly: m.readOnly)
+            )
+            let fsDev = VZVirtioFileSystemDeviceConfiguration(tag: m.tag)
+            fsDev.share = share
+            fsDevices.append(fsDev)
+            fullCmdline += " vmtr.mount=\(m.tag):\(m.guestPath)"
+        }
+        boot.commandLine = fullCmdline
         config.bootLoader = boot
+        if !fsDevices.isEmpty {
+            config.directorySharingDevices = fsDevices
+        }
 
         let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
         if cfg.headless {
@@ -288,6 +312,216 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         }
     }
 
+    private func handleFilePut(_ cfd: Int32, guestPath: String, hostPath: String) {
+        let gpBytes = Array(guestPath.utf8)
+        guard gpBytes.count > 0 && gpBytes.count <= 65535 else {
+            let msg = "ERR invalid guest path\n"
+            _ = msg.withCString { write(cfd, $0, strlen($0)) }
+            close(cfd)
+            return
+        }
+        var st = stat()
+        guard stat(hostPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            let msg = "ERR cannot read host file: \(hostPath)\n"
+            _ = msg.withCString { write(cfd, $0, strlen($0)) }
+            close(cfd)
+            return
+        }
+        let fileSize = UInt64(st.st_size)
+        let hfd = open(hostPath, O_RDONLY)
+        guard hfd >= 0 else {
+            let msg = "ERR open \(hostPath): \(String(cString: strerror(errno)))\n"
+            _ = msg.withCString { write(cfd, $0, strlen($0)) }
+            close(cfd)
+            return
+        }
+        vmQueue.async {
+            guard let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice else {
+                close(hfd)
+                let msg = "ERR vsock unavailable\n"
+                _ = msg.withCString { write(cfd, $0, strlen($0)) }
+                close(cfd)
+                return
+            }
+            sockDev.connect(toPort: 10810) { result in
+                switch result {
+                case .failure(let err):
+                    close(hfd)
+                    let msg = "ERR agent connect: \(err.localizedDescription)\n"
+                    _ = msg.withCString { write(cfd, $0, strlen($0)) }
+                    close(cfd)
+                case .success(let conn):
+                    let vfd = dup(conn.fileDescriptor)
+                    guard vfd >= 0 else { close(hfd); close(cfd); return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        defer {
+                            withExtendedLifetime(conn) {
+                                close(hfd)
+                                close(vfd)
+                                close(cfd)
+                            }
+                        }
+                        var hdr: [UInt8] = [
+                            0x05, 0x00,
+                            UInt8((gpBytes.count >> 8) & 0xff),
+                            UInt8(gpBytes.count & 0xff)
+                        ]
+                        var szBuf = [UInt8](repeating: 0, count: 8)
+                        var v = fileSize
+                        for idx in stride(from: 7, through: 0, by: -1) {
+                            szBuf[idx] = UInt8(v & 0xff)
+                            v >>= 8
+                        }
+                        var ok = self.writeExactFD(vfd, &hdr, 4) &&
+                                 gpBytes.withUnsafeBufferPointer({ self.writeExactFD(vfd, $0.baseAddress!, gpBytes.count) }) &&
+                                 self.writeExactFD(vfd, &szBuf, 8)
+                        var buf = [UInt8](repeating: 0, count: 32768)
+                        while ok {
+                            let r = read(hfd, &buf, buf.count)
+                            if r == 0 { break }
+                            if r < 0 {
+                                if errno == EINTR { continue }
+                                ok = false; break
+                            }
+                            if !self.writeExactFD(vfd, &buf, r) { ok = false; break }
+                        }
+                        var ack: UInt8 = 1
+                        let reply = (ok && self.readExactFD(vfd, &ack, 1) && ack == 0)
+                            ? "OK copied \(fileSize) bytes\n"
+                            : "ERR failed writing guest file \(guestPath)\n"
+                        _ = reply.withCString { write(cfd, $0, strlen($0)) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleFileGet(_ cfd: Int32, guestPath: String, hostPath: String) {
+        let gpBytes = Array(guestPath.utf8)
+        guard gpBytes.count > 0 && gpBytes.count <= 65535 else {
+            let msg = "ERR invalid guest path\n"
+            _ = msg.withCString { write(cfd, $0, strlen($0)) }
+            close(cfd)
+            return
+        }
+        vmQueue.async {
+            guard let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice else {
+                let msg = "ERR vsock unavailable\n"
+                _ = msg.withCString { write(cfd, $0, strlen($0)) }
+                close(cfd)
+                return
+            }
+            sockDev.connect(toPort: 10810) { result in
+                switch result {
+                case .failure(let err):
+                    let msg = "ERR agent connect: \(err.localizedDescription)\n"
+                    _ = msg.withCString { write(cfd, $0, strlen($0)) }
+                    close(cfd)
+                case .success(let conn):
+                    let vfd = dup(conn.fileDescriptor)
+                    guard vfd >= 0 else { close(cfd); return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        defer {
+                            withExtendedLifetime(conn) {
+                                close(vfd)
+                                close(cfd)
+                            }
+                        }
+                        var hdr: [UInt8] = [
+                            0x06, 0x00,
+                            UInt8((gpBytes.count >> 8) & 0xff),
+                            UInt8(gpBytes.count & 0xff)
+                        ]
+                        var ack: UInt8 = 1
+                        guard self.writeExactFD(vfd, &hdr, 4),
+                              gpBytes.withUnsafeBufferPointer({ self.writeExactFD(vfd, $0.baseAddress!, gpBytes.count) }),
+                              self.readExactFD(vfd, &ack, 1),
+                              ack == 0 else {
+                            let msg = "ERR guest file not found: \(guestPath)\n"
+                            _ = msg.withCString { write(cfd, $0, strlen($0)) }
+                            return
+                        }
+                        var szBuf = [UInt8](repeating: 0, count: 8)
+                        guard self.readExactFD(vfd, &szBuf, 8) else {
+                            let msg = "ERR truncated response\n"
+                            _ = msg.withCString { write(cfd, $0, strlen($0)) }
+                            return
+                        }
+                        var fileSize: UInt64 = 0
+                        for b in szBuf { fileSize = (fileSize << 8) | UInt64(b) }
+                        let hfd = open(hostPath, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+                        guard hfd >= 0 else {
+                            let msg = "ERR open \(hostPath): \(String(cString: strerror(errno)))\n"
+                            _ = msg.withCString { write(cfd, $0, strlen($0)) }
+                            return
+                        }
+                        var buf = [UInt8](repeating: 0, count: 32768)
+                        var rem = fileSize
+                        var ok = true
+                        while rem > 0 {
+                            let chunk = Int(min(rem, UInt64(buf.count)))
+                            if !self.readExactFD(vfd, &buf, chunk) || !self.writeExactFD(hfd, &buf, chunk) {
+                                ok = false; break
+                            }
+                            rem -= UInt64(chunk)
+                        }
+                        close(hfd)
+                        let reply = ok ? "OK copied \(fileSize) bytes\n" : "ERR failed writing host file \(hostPath)\n"
+                        _ = reply.withCString { write(cfd, $0, strlen($0)) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func initiateGracefulStop() {
+        vmQueue.async {
+            guard !self.stopping else { return }
+            self.stopping = true
+            // 1. Ask in-guest vmtr-agent for clean SIGTERM -> drain -> sync -> poweroff.
+            if let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice {
+                sockDev.connect(toPort: 10810) { res in
+                    if case .success(let conn) = res {
+                        var hdr: [UInt8] = [0x02, 0x00, 0x00, 0x00]
+                        _ = write(conn.fileDescriptor, &hdr, 4)
+                        var ack: UInt8 = 0
+                        _ = read(conn.fileDescriptor, &ack, 1)
+                        conn.close()
+                    }
+                }
+            }
+            _ = try? self.vm.requestStop()
+            // 2. Fallback if guest has no agent / is hung: pause, commit root, stop.
+            self.vmQueue.asyncAfter(deadline: .now() + 3.0) {
+                self.vm.pause { _ in
+                    var gen: UInt64 = 0
+                    var errBuf = [CChar](repeating: 0, count: 256)
+                    if vmtr_commit(self.store, "", nil, 0, &gen, &errBuf, errBuf.count) == 0 {
+                        fputs("vm-tr: committed root \(gen) on stop\n", stderr)
+                    }
+                    self.vm.stop { _ in
+                        self.cleanup()
+                        exit(0)
+                    }
+                }
+            }
+        }
+    }
+
+    private func installSignalHandlers() {
+        var sigs: [Int32] = [SIGTERM]
+        if cfg.headless { sigs.append(SIGINT) }
+        for sig in sigs {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: vmQueue)
+            src.setEventHandler { [weak self] in
+                self?.initiateGracefulStop()
+            }
+            src.resume()
+            signalSources.append(src)
+        }
+    }
+
     private func handleControlClient(_ cfd: Int32) {
         var data = Data()
         var tmp = [UInt8](repeating: 0, count: 4096)
@@ -308,6 +542,22 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             handleExecClient(cfd, command: cmdStr)
             return
         }
+        if line.hasPrefix("PUT ") {
+            let rest = String(line.dropFirst(4))
+            let pair = rest.split(separator: "\t", maxSplits: 1).map(String.init)
+            if pair.count == 2 {
+                handleFilePut(cfd, guestPath: pair[0], hostPath: pair[1])
+                return
+            }
+        }
+        if line.hasPrefix("GET ") {
+            let rest = String(line.dropFirst(4))
+            let pair = rest.split(separator: "\t", maxSplits: 1).map(String.init)
+            if pair.count == 2 {
+                handleFileGet(cfd, guestPath: pair[0], hostPath: pair[1])
+                return
+            }
+        }
         defer { close(cfd) }
         let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
         guard let cmd = parts.first else { return }
@@ -323,35 +573,7 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         } else if cmd == "STOP" {
             let reply = "OK stopping\n"
             _ = reply.withCString { write(cfd, $0, strlen($0)) }
-            vmQueue.async {
-                // 1. Ask in-guest vmtr-agent for clean SIGTERM -> sync -> poweroff.
-                if let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice {
-                    sockDev.connect(toPort: 10810) { res in
-                        if case .success(let conn) = res {
-                            var hdr: [UInt8] = [0x02, 0x00, 0x00, 0x00]
-                            _ = write(conn.fileDescriptor, &hdr, 4)
-                            var ack: UInt8 = 0
-                            _ = read(conn.fileDescriptor, &ack, 1)
-                            conn.close()
-                        }
-                    }
-                }
-                _ = try? self.vm.requestStop()
-                // 2. Fallback if guest has no agent / is hung: pause, commit root, stop.
-                self.vmQueue.asyncAfter(deadline: .now() + 3.0) {
-                    self.vm.pause { _ in
-                        var gen: UInt64 = 0
-                        var errBuf = [CChar](repeating: 0, count: 256)
-                        if vmtr_commit(self.store, "", nil, 0, &gen, &errBuf, errBuf.count) == 0 {
-                            fputs("vm-tr: committed root \(gen) on stop\n", stderr)
-                        }
-                        self.vm.stop { _ in
-                            self.cleanup()
-                            exit(0)
-                        }
-                    }
-                }
-            }
+            initiateGracefulStop()
         } else {
             let reply = "ERR unknown command\n"
             _ = reply.withCString { write(cfd, $0, strlen($0)) }
@@ -525,6 +747,7 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
 
         startControlSocket()
         startPortForwards()
+        installSignalHandlers()
         if !cfg.headless {
             enableRawTerminal()
         }
