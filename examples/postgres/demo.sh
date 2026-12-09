@@ -8,9 +8,8 @@ ROOT="$PWD"
 BIN="$ROOT/.build/release/vm-tr"
 OUT="$ROOT/guest"
 
-PSQL=$(command -v psql || true)
-[ -n "$PSQL" ] || PSQL="/Users/hwu/dev/pgtr-file/build/install/bin/psql"
-[ -x "$PSQL" ] || { echo "psql not found in PATH"; exit 1; }
+PSQL="${PSQL:-$(command -v psql || true)}"
+[ -x "$PSQL" ] || { echo "psql not found in PATH (set PSQL=/path/to/psql)"; exit 1; }
 [ -f "$OUT/pg-base.vmtr" ] || "$ROOT/examples/postgres/build-pg-image.sh"
 
 cleanup() {
