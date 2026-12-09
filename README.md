@@ -41,18 +41,36 @@ macOS Host (Swift + Virtualization.framework)           ARM64 Linux Guest
 
 ---
 
-## Build & Test
+## Install (Zero Docker Required)
+
+Download the latest Apple Silicon release tarball (includes `vm-tr` + prebuilt Linux 6.12 `vmlinuz`, `initrd.img`, and `alpine.vmtr` template):
 
 ```bash
-make test    # run C CoW block store + NBD loopback protocol tests
-make build   # build release binary (.build/release/vm-tr) and ad-hoc sign with virtualization entitlement
+tar -xzf vm-tr-v0.1.0-darwin-arm64.tar.gz
+./vm-tr-v0.1.0-darwin-arm64/install.sh   # installs to ~/.local (override with PREFIX=/usr/local)
 ```
 
-No paid Apple Developer certificate is required—`make build` ad-hoc signs `.build/release/vm-tr` with `com.apple.security.virtualization`.
+Then boot a fresh Alpine Linux VM in two commands:
+
+```bash
+vm-tr init dev.vmtr --alpine   # instant CoW clone of the bundled Alpine template
+vm-tr run dev.vmtr             # auto-discovers bundled vmlinuz & initrd (~0.3s boot)
+```
+
+Or build from source:
+
+```bash
+make test      # run C CoW block store + NBD loopback protocol tests
+make build     # build release binary (.build/release/vm-tr) and ad-hoc sign with virtualization entitlement
+make test-cli  # run CLI smoke tests
+make dist      # build release tarball in dist/
+```
+
+No paid Apple Developer certificate is required—`make build` (and `install.sh`) ad-hoc signs `vm-tr` with `com.apple.security.virtualization`.
 
 ---
 
-## Quick Start
+## Quick Start (From Source)
 
 ### 1. Build the Alpine Linux guest kernel & initrd
 
@@ -69,8 +87,8 @@ BIN=.build/release/vm-tr
 # Import the 256 MB ext4 rootfs (~1.5 MB sparse on disk)
 $BIN import guest/rootfs.raw guest/alpine.vmtr
 
-# Boot into an interactive Linux shell (~0.3s)
-$BIN run guest/alpine.vmtr --kernel guest/vmlinuz --initrd guest/initrd.img --cpus 2 --memory 512
+# Boot into an interactive Linux shell (~0.3s; auto-discovers guest/vmlinuz & guest/initrd.img)
+$BIN run guest/alpine.vmtr --cpus 2 --memory 512
 ```
 
 ### 3. Snapshot, branch, rewind, and verify
@@ -114,10 +132,11 @@ $BIN run guest/app.vmtr \
 
 | Command | Description |
 |---|---|
-| `vm-tr init FILE --size SIZE` | Create a new empty sparse `.vmtr` disk image (e.g. `512M`, `4G`). |
+| `vm-tr init FILE [--size SIZE \| --alpine]` | Create a new empty sparse `.vmtr` disk image (`4G` default) or CoW-clone the bundled Alpine template. |
 | `vm-tr import RAW.img FILE` | Pack a raw disk image into `.vmtr` (skips zero blocks, marks `imported`). |
 | `vm-tr export FILE RAW.img [GEN\|MARK]` | Export the head root (or a specific generation/mark) to a sparse raw image. |
-| `vm-tr run FILE --kernel K [OPTIONS]` | Boot the VM (`--initrd`, `--cpus`, `--memory`, `--port H:G`, `--headless`, `--cmdline`, `--restore-state`). |
+| `vm-tr run FILE [OPTIONS]` | Boot the VM (auto-discovers bundled `--kernel`/`--initrd`; supports `--cpus`, `--memory`, `--port H:G`, `--headless`, `--cmdline`, `--restore-state`). |
+| `vm-tr status FILE` | Show running/stopped state (and PID), head root/mark, root count, and on-disk vs. apparent size. |
 | `vm-tr mark FILE NAME [--with-ram]` | Commit a named immutable root (live via control socket if running, or offline). |
 | `vm-tr stop FILE` | Gracefully shut down a running VM and commit a final root. |
 | `vm-tr roots FILE` | List all kept roots (generation, block, timestamp, live 8 KB pages, marks, head). |

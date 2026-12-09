@@ -1,9 +1,42 @@
 import Foundation
 import CVMtr
 
+let vmtrVersion = "0.1.0"
+
 func die(_ msg: String) -> Never {
     fputs("vm-tr: \(msg)\n", stderr)
     exit(1)
+}
+
+func fmtBytes(_ b: UInt64) -> String {
+    if b >= (1 << 30) { return String(format: "%.1f GB", Double(b) / Double(1 << 30)) }
+    if b >= (1 << 20) { return String(format: "%.1f MB", Double(b) / Double(1 << 20)) }
+    if b >= (1 << 10) { return String(format: "%.1f KB", Double(b) / Double(1 << 10)) }
+    return "\(b) B"
+}
+
+/// Resolves bundled guest assets (vmlinuz, initrd.img, alpine.vmtr) from:
+/// 1. Explicit environment variable (VM_TR_KERNEL / VM_TR_INITRD / VM_TR_ALPINE)
+/// 2. <executable>/../share/vm-tr/<name> (Homebrew & release tarball layout)
+/// 3. <executable>/share/vm-tr/<name>
+/// 4. ~/.vm-tr/<name>
+/// 5. ./guest/<name> (repo dev layout)
+func resolveAsset(_ name: String, envVar: String?) -> String? {
+    let fm = FileManager.default
+    if let env = envVar, let val = ProcessInfo.processInfo.environment[env], !val.isEmpty {
+        if fm.fileExists(atPath: val) { return val }
+    }
+    var candidates: [String] = []
+    if let exe = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent() {
+        candidates.append(exe.appendingPathComponent("../share/vm-tr/\(name)").standardized.path)
+        candidates.append(exe.appendingPathComponent("share/vm-tr/\(name)").standardized.path)
+    }
+    candidates.append(fm.homeDirectoryForCurrentUser.appendingPathComponent(".vm-tr/\(name)").path)
+    candidates.append("guest/\(name)")
+    for c in candidates {
+        if fm.fileExists(atPath: c) { return c }
+    }
+    return nil
 }
 
 func parseSize(_ s: String) -> UInt64 {
@@ -58,10 +91,11 @@ func sendControl(_ vmtrPath: String, command: String) -> String? {
 
 func printUsage() -> Never {
     fputs("""
-    usage: vm-tr init FILE --size SIZE
+    usage: vm-tr init FILE [--size SIZE | --alpine]
            vm-tr import RAW.img FILE
            vm-tr export FILE RAW.img [GEN|MARK]
-           vm-tr run FILE --kernel VMLINUZ [--initrd INITRD] [--cpus N] [--memory MB] [--port HOST:GUEST]... [--headless] [--cmdline STR] [--restore-state]
+           vm-tr run FILE [--kernel VMLINUZ] [--initrd INITRD] [--cpus N] [--memory MB] [--port HOST:GUEST]... [--headless] [--cmdline STR] [--restore-state]
+           vm-tr status FILE
            vm-tr mark FILE NAME [--with-ram]
            vm-tr stop FILE
            vm-tr roots FILE
@@ -70,12 +104,17 @@ func printUsage() -> Never {
            vm-tr drop FILE GEN|MARK
            vm-tr gc FILE
            vm-tr fsck FILE
+           vm-tr --version
 
     """, stderr)
     exit(1)
 }
 
 let args = CommandLine.arguments
+if args.count >= 2 && (args[1] == "--version" || args[1] == "-V" || args[1] == "version") {
+    print("vm-tr \(vmtrVersion)")
+    exit(0)
+}
 if args.count < 3 { printUsage() }
 
 let cmd = args[1]
@@ -85,19 +124,79 @@ switch cmd {
 case "init":
     let file = args[2]
     var sizeStr = "4G"
+    var useAlpine = false
     var i = 3
     while i < args.count {
         if args[i] == "--size" && i + 1 < args.count {
             sizeStr = args[i + 1]; i += 2
+        } else if args[i] == "--alpine" {
+            useAlpine = true; i += 1
         } else {
             die("unknown option \(args[i])")
         }
     }
-    let bytes = parseSize(sizeStr)
-    if vmtr_create(file, bytes, &errBuf, errBuf.count) != 0 {
+    if useAlpine {
+        guard let base = resolveAsset("alpine.vmtr", envVar: "VM_TR_ALPINE") else {
+            die("bundled alpine.vmtr not found (install release bundle, set VM_TR_ALPINE, or run ./scripts/make-guest.sh)")
+        }
+        var cow: Int32 = 0
+        if vmtr_branch(base, file, nil, &cow, &errBuf, errBuf.count) != 0 {
+            die(String(cString: errBuf))
+        }
+        print("initialized \(file) from alpine template (\(cow != 0 ? "copy-on-write" : "copied"))")
+    } else {
+        let bytes = parseSize(sizeStr)
+        if vmtr_create(file, bytes, &errBuf, errBuf.count) != 0 {
+            die(String(cString: errBuf))
+        }
+        print("initialized \(file) (\(sizeStr), sparse CoW root 1)")
+    }
+
+case "status":
+    let file = args[2]
+    var st = stat()
+    guard stat(file, &st) == 0 else {
+        die("\(file): \(String(cString: strerror(errno)))")
+    }
+    var entsPtr: UnsafeMutablePointer<VmtrRootEnt>?
+    var nroots: UInt32 = 0
+    var headBlk: UInt32 = 0
+    if vmtr_list_roots(file, &entsPtr, &nroots, &headBlk, &errBuf, errBuf.count) != 0 {
         die(String(cString: errBuf))
     }
-    print("initialized \(file) (\(sizeStr), sparse CoW root 1)")
+    defer { free(entsPtr) }
+
+    var runningInfo = "stopped"
+    if let reply = sendControl(file, command: "PING")?.trimmingCharacters(in: .whitespacesAndNewlines),
+       reply.hasPrefix("OK") {
+        let detail = reply.dropFirst(2).trimmingCharacters(in: .whitespaces)
+        runningInfo = detail.isEmpty ? "running" : "running (\(detail))"
+    }
+    var headGen: UInt64 = 0
+    var headPages: UInt64 = 0
+    var headMark = ""
+    if let ents = entsPtr {
+        for idx in 0..<Int(nroots) {
+            let e = ents[idx]
+            if e.blk == headBlk {
+                headGen = e.gen
+                headPages = e.live_blocks
+                var nameCopy = e.name
+                headMark = withUnsafePointer(to: &nameCopy) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: 64) { String(cString: $0) }
+                }
+                break
+            }
+        }
+    }
+    let diskBytes = UInt64(st.st_blocks) * 512
+    let apparentBytes = UInt64(st.st_size)
+    let markSuffix = headMark.isEmpty ? "" : " (mark=\(headMark))"
+    print("file:    \(file)")
+    print("state:   \(runningInfo)")
+    print("head:    root \(headGen)\(markSuffix), \(headPages) live pages (\(fmtBytes(headPages * 8192)))")
+    print("roots:   \(nroots)")
+    print("size:    \(fmtBytes(diskBytes)) on disk (\(fmtBytes(apparentBytes)) apparent)")
 
 case "import":
     if args.count < 4 { die("usage: vm-tr import RAW.img FILE") }
@@ -256,11 +355,15 @@ case "run":
             die("unknown option \(args[i])")
         }
     }
-    guard let k = kernel else { die("run requires --kernel VMLINUZ") }
+    let resolvedKernel = kernel ?? resolveAsset("vmlinuz", envVar: "VM_TR_KERNEL")
+    guard let k = resolvedKernel else {
+        die("kernel not found; pass --kernel VMLINUZ, set VM_TR_KERNEL, or install the release bundle")
+    }
+    let resolvedInitrd = initrd ?? resolveAsset("initrd.img", envVar: "VM_TR_INITRD")
     let cfg = VMRunConfig(
         vmtrPath: file,
         kernelPath: k,
-        initrdPath: initrd,
+        initrdPath: resolvedInitrd,
         cmdline: cmdline,
         cpus: cpus,
         memoryMB: memoryMB,

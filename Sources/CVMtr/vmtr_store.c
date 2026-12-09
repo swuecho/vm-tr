@@ -1215,28 +1215,46 @@ vmtr_list_roots(const char *path, VmtrRootEnt **out_ents,
 	int			fd = open(path, O_RDONLY);
 	VmtrHead	head;
 	size_t		len = 0;
+	VmtrRootEnt *ents = NULL;
 
 	if (fd < 0)
 	{
 		set_err(err, errlen, "%s: %s", path, strerror(errno));
 		return -1;
 	}
-	flock(fd, LOCK_SH);
-	if (read_best_head(fd, &head, NULL) < 0)
+	/*
+	 * Do not block on LOCK_SH: a running VM holds LOCK_EX for its lifetime.
+	 * Dual CRC-32C headers + immutable committed roots allow lock-free reads;
+	 * retry briefly in case a live commit is flipping header slots.
+	 */
+	for (int attempt = 0; attempt < 3; attempt++)
 	{
-		set_err(err, errlen, "%s: not a valid vmtr file", path);
-		close(fd);
-		return -1;
-	}
-	VmtrRootEnt *ents = (VmtrRootEnt *) read_stream(fd, head.root_list, head.file_hwm, &len);
-
-	close(fd);
-	if (len != (size_t) head.nroots * sizeof(VmtrRootEnt))
-	{
+		if (read_best_head(fd, &head, NULL) < 0)
+		{
+			if (attempt == 2)
+			{
+				set_err(err, errlen, "%s: not a valid vmtr file", path);
+				close(fd);
+				return -1;
+			}
+			usleep(10000);
+			continue;
+		}
+		len = 0;
+		ents = (VmtrRootEnt *) read_stream(fd, head.root_list, head.file_hwm, &len);
+		if (len == (size_t) head.nroots * sizeof(VmtrRootEnt))
+			break;
 		free(ents);
-		set_err(err, errlen, "%s: corrupt root list", path);
-		return -1;
+		ents = NULL;
+		if (attempt == 2)
+		{
+			set_err(err, errlen, "%s: corrupt root list", path);
+			close(fd);
+			return -1;
+		}
+		usleep(10000);
 	}
+	close(fd);
 	*out_ents = ents;
 	*out_nroots = head.nroots;
 	if (out_head_blk)

@@ -62,6 +62,7 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
     private var fwdFDs: [Int32] = []
     private var origTermios = termios()
     private var rawModeEnabled = false
+    private var cleanedUp = false
 
     init(cfg: VMRunConfig) throws {
         self.cfg = cfg
@@ -76,12 +77,22 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         super.init()
     }
 
-    deinit {
+    private func cleanup() {
+        guard !cleanedUp else { return }
+        cleanedUp = true
         restoreTerminal()
         for f in fwdFDs { close(f) }
-        if ctlFD >= 0 { close(ctlFD) }
+        fwdFDs.removeAll()
+        if ctlFD >= 0 {
+            close(ctlFD)
+            ctlFD = -1
+        }
         unlink(ctlPath)
         vmtr_close(store)
+    }
+
+    deinit {
+        cleanup()
     }
 
     private func enableRawTerminal() {
@@ -185,7 +196,10 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
         guard let cmd = parts.first else { return }
 
-        if cmd == "MARK" {
+        if cmd == "PING" {
+            let reply = "OK pid=\(getpid())\n"
+            _ = reply.withCString { write(cfd, $0, strlen($0)) }
+        } else if cmd == "MARK" {
             let name = parts.count > 1 ? parts[1] : ""
             let withRam = parts.count > 2 && parts[2] == "--with-ram"
             let reply = self.performLiveSnapshot(mark: name, withRam: withRam)
@@ -216,7 +230,7 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
                             fputs("vm-tr: committed root \(gen) on stop\n", stderr)
                         }
                         self.vm.stop { _ in
-                            self.restoreTerminal()
+                            self.cleanup()
                             exit(0)
                         }
                     }
@@ -458,12 +472,14 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         if vmtr_commit(store, "", nil, 0, &gen, &errBuf, errBuf.count) == 0 {
             fputs("\nvm-tr: guest stopped cleanly; committed root \(gen)\n", stderr)
         }
+        cleanup()
         exit(0)
     }
 
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         restoreTerminal()
         fputs("\nvm-tr: VM stopped with error: \(error.localizedDescription)\n", stderr)
+        cleanup()
         exit(1)
     }
 }
