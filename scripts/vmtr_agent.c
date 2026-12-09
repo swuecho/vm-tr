@@ -7,6 +7,9 @@
  *                                     reply 0x00 (OK) or 0x01 (ERR), then relay.
  *   [0x02, 0x00, 0x00,    0x00]    -> graceful shutdown (SIGTERM PID 1, sync, poweroff).
  *   [0x03, 0x00, 0x00,    0x00]    -> ping (reply 0x00).
+ *   [0x04, 0x00, len_hi,  len_lo]  -> exec shell command inside guest rootfs:
+ *                                     host sends `len` bytes of cmd, agent replies 0x00,
+ *                                     streams [0x01, hi, lo] + bytes, then [0x00, code, 0x00].
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -25,6 +28,7 @@
 #include <sys/ioctl.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <linux/vm_sockets.h>
 #include <unistd.h>
 
@@ -32,6 +36,7 @@
 #define CMD_TCP_CONNECT		0x01u
 #define CMD_SHUTDOWN		0x02u
 #define CMD_PING			0x03u
+#define CMD_EXEC			0x04u
 
 #define MAX_ACTIVE_CONNS	256
 #define BUF_SZ				32768
@@ -258,6 +263,141 @@ relay_fds(int a, int b)
 	free(ba);
 }
 
+static int
+write_exact(int fd, const void *buf, size_t n)
+{
+	const uint8_t *p = buf;
+
+	while (n > 0)
+	{
+		ssize_t		w = write(fd, p, n);
+
+		if (w < 0)
+		{
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (w == 0)
+			return -1;
+		p += w;
+		n -= (size_t) w;
+	}
+	return 0;
+}
+
+static void
+handle_exec(int vfd, uint16_t cmd_len)
+{
+	char	   *cmd;
+	uint8_t		status;
+	int			pfd[2];
+	pid_t		pid;
+
+	if (cmd_len == 0)
+	{
+		status = 0x01;
+		(void) write(vfd, &status, 1);
+		return;
+	}
+	cmd = malloc((size_t) cmd_len + 1);
+	if (!cmd)
+	{
+		status = 0x01;
+		(void) write(vfd, &status, 1);
+		return;
+	}
+	if (read_exact(vfd, cmd, cmd_len) < 0)
+	{
+		free(cmd);
+		return;
+	}
+	cmd[cmd_len] = '\0';
+
+	if (pipe(pfd) < 0)
+	{
+		free(cmd);
+		status = 0x01;
+		(void) write(vfd, &status, 1);
+		return;
+	}
+
+	pid = fork();
+	if (pid < 0)
+	{
+		close(pfd[0]);
+		close(pfd[1]);
+		free(cmd);
+		status = 0x01;
+		(void) write(vfd, &status, 1);
+		return;
+	}
+
+	if (pid == 0)
+	{
+		int			devnull = open("/dev/null", O_RDONLY);
+
+		close(vfd);
+		close(pfd[0]);
+		if (devnull >= 0)
+		{
+			dup2(devnull, STDIN_FILENO);
+			if (devnull > 2)
+				close(devnull);
+		}
+		dup2(pfd[1], STDOUT_FILENO);
+		dup2(pfd[1], STDERR_FILENO);
+		if (pfd[1] > 2)
+			close(pfd[1]);
+
+		/* Enter the switched guest rootfs (PID 1's root). */
+		if (chroot("/proc/1/root") == 0)
+			(void) chdir("/");
+
+		setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+		setenv("HOME", "/root", 1);
+		execl("/bin/sh", "sh", "-c", cmd, (char *) NULL);
+		_exit(127);
+	}
+
+	close(pfd[1]);
+	free(cmd);
+
+	status = 0x00;
+	if (write_exact(vfd, &status, 1) == 0)
+	{
+		uint8_t		buf[16384];
+		ssize_t		r;
+
+		while ((r = read(pfd[0], buf, sizeof(buf))) > 0)
+		{
+			uint8_t		fhdr[3] = {
+				0x01,
+				(uint8_t) ((r >> 8) & 0xff),
+				(uint8_t) (r & 0xff)
+			};
+
+			if (write_exact(vfd, fhdr, 3) < 0 || write_exact(vfd, buf, (size_t) r) < 0)
+				break;
+		}
+	}
+	close(pfd[0]);
+
+	int			st = 0;
+	uint8_t		exit_code = 1;
+
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+	if (WIFEXITED(st))
+		exit_code = (uint8_t) WEXITSTATUS(st);
+	else if (WIFSIGNALED(st))
+		exit_code = (uint8_t) (128 + WTERMSIG(st));
+
+	uint8_t		end_frame[3] = {0x00, exit_code, 0x00};
+
+	(void) write_exact(vfd, end_frame, 3);
+}
+
 static void *
 handle_client(void *arg)
 {
@@ -306,6 +446,12 @@ handle_client(void *arg)
 		if (write(vfd, &status, 1) == 1)
 			relay_fds(vfd, tfd);
 		close(tfd);
+	}
+	else if (hdr[0] == CMD_EXEC)
+	{
+		uint16_t	cmd_len = (uint16_t) (((uint16_t) hdr[2] << 8) | hdr[3]);
+
+		handle_exec(vfd, cmd_len);
 	}
 	else
 	{

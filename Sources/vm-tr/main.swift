@@ -59,12 +59,11 @@ func parseSize(_ s: String) -> UInt64 {
     return v * mult
 }
 
-func sendControl(_ vmtrPath: String, command: String) -> String? {
+func connectControl(_ vmtrPath: String) -> Int32? {
     let ctlPath = vmtrPath + ".ctl"
     guard FileManager.default.fileExists(atPath: ctlPath) else { return nil }
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return nil }
-    defer { close(fd) }
 
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
@@ -79,7 +78,30 @@ func sendControl(_ vmtrPath: String, command: String) -> String? {
             Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
         }
     }
-    guard rc == 0 else { return nil }
+    guard rc == 0 else {
+        close(fd)
+        return nil
+    }
+    return fd
+}
+
+func readExactClient(_ fd: Int32, _ buf: UnsafeMutablePointer<UInt8>, _ count: Int) -> Bool {
+    var off = 0
+    while off < count {
+        let r = read(fd, buf.advanced(by: off), count - off)
+        if r < 0 {
+            if errno == EINTR { continue }
+            return false
+        }
+        if r == 0 { return false }
+        off += r
+    }
+    return true
+}
+
+func sendControl(_ vmtrPath: String, command: String) -> String? {
+    guard let fd = connectControl(vmtrPath) else { return nil }
+    defer { close(fd) }
 
     let msg = command + "\n"
     _ = msg.withCString { write(fd, $0, strlen($0)) }
@@ -89,12 +111,62 @@ func sendControl(_ vmtrPath: String, command: String) -> String? {
     return String(bytes: buf[0..<n], encoding: .utf8)
 }
 
+/// Runs a shell command inside a running VM over vsock (via `<file>.ctl`).
+/// If `streamToStdout` is true, writes chunks directly to stdout; otherwise captures into Data.
+/// Returns `(exitCode, capturedOutput)` or `nil` if the VM control socket is unavailable.
+func execControl(_ vmtrPath: String, command: String, streamToStdout: Bool) -> (Int32, Data)? {
+    guard let fd = connectControl(vmtrPath) else { return nil }
+    defer { close(fd) }
+
+    let req = Array("EXEC \(command)\n".utf8)
+    var off = 0
+    while off < req.count {
+        let w = req.withUnsafeBytes { ptr in
+            write(fd, ptr.baseAddress!.advanced(by: off), req.count - off)
+        }
+        if w <= 0 { return nil }
+        off += w
+    }
+
+    var captured = Data()
+    var fhdr = [UInt8](repeating: 0, count: 3)
+    var payload = [UInt8](repeating: 0, count: 65536)
+    var exitCode: Int32 = 127
+
+    while readExactClient(fd, &fhdr, 3) {
+        if fhdr[0] == 0x01 {
+            let len = (Int(fhdr[1]) << 8) | Int(fhdr[2])
+            guard len <= payload.count, readExactClient(fd, &payload, len) else { break }
+            if streamToStdout {
+                var woff = 0
+                while woff < len {
+                    let w = payload.withUnsafeBytes { ptr in
+                        write(STDOUT_FILENO, ptr.baseAddress!.advanced(by: woff), len - woff)
+                    }
+                    if w <= 0 { break }
+                    woff += w
+                }
+            } else {
+                captured.append(payload, count: len)
+            }
+        } else if fhdr[0] == 0x00 {
+            exitCode = Int32(fhdr[1])
+            break
+        } else {
+            break
+        }
+    }
+    return (exitCode, captured)
+}
+
 func printUsage() -> Never {
     fputs("""
     usage: vm-tr init FILE [--size SIZE | --alpine]
            vm-tr import RAW.img FILE
            vm-tr export FILE RAW.img [GEN|MARK]
            vm-tr run FILE [--kernel VMLINUZ] [--initrd INITRD] [--cpus N] [--memory MB] [--port HOST:GUEST]... [--headless] [--cmdline STR] [--restore-state]
+           vm-tr exec FILE [--] COMMAND...
+           vm-tr multiverse FILE [--keep-winner DST] [--cpus N] [--memory MB] (-c CMD)... [-- CMD1 CMD2 ...]
            vm-tr status FILE
            vm-tr mark FILE NAME [--with-ram]
            vm-tr stop FILE
@@ -310,6 +382,185 @@ case "stop":
     } else {
         die("\(args[2]) is not running")
     }
+
+case "exec":
+    if args.count < 4 { die("usage: vm-tr exec FILE [--] COMMAND...") }
+    let file = args[2]
+    var cmdStart = 3
+    if args[cmdStart] == "--" { cmdStart += 1 }
+    if cmdStart >= args.count { die("usage: vm-tr exec FILE [--] COMMAND...") }
+    let command = args[cmdStart..<args.count].joined(separator: " ")
+    guard let (code, _) = execControl(file, command: command, streamToStdout: true) else {
+        die("\(file) is not running (or agent unavailable)")
+    }
+    exit(code)
+
+case "multiverse":
+    let baseFile = args[2]
+    var keepWinner: String?
+    var cpus = 2
+    var memoryMB: UInt64 = 512
+    var kernelOpt: String?
+    var initrdOpt: String?
+    var cmds: [String] = []
+    var i = 3
+    while i < args.count {
+        switch args[i] {
+        case "--keep-winner":
+            guard i + 1 < args.count else { die("--keep-winner needs a destination path") }
+            keepWinner = args[i + 1]; i += 2
+        case "--cpus":
+            guard i + 1 < args.count, let v = Int(args[i + 1]) else { die("--cpus needs an int") }
+            cpus = v; i += 2
+        case "--memory":
+            guard i + 1 < args.count, let v = UInt64(args[i + 1]) else { die("--memory needs MB") }
+            memoryMB = v; i += 2
+        case "--kernel":
+            guard i + 1 < args.count else { die("--kernel needs a path") }
+            kernelOpt = args[i + 1]; i += 2
+        case "--initrd":
+            guard i + 1 < args.count else { die("--initrd needs a path") }
+            initrdOpt = args[i + 1]; i += 2
+        case "-c", "--cmd":
+            guard i + 1 < args.count else { die("-c needs a command") }
+            cmds.append(args[i + 1]); i += 2
+        case "--":
+            i += 1
+            while i < args.count {
+                cmds.append(args[i]); i += 1
+            }
+        default:
+            die("unknown option \(args[i]) (pass commands with -c CMD or after --)")
+        }
+    }
+    if cmds.isEmpty {
+        die("usage: vm-tr multiverse FILE [--keep-winner DST] (-c CMD)... [-- CMD1 CMD2 ...]")
+    }
+    if let dst = keepWinner, FileManager.default.fileExists(atPath: dst) {
+        die("\(dst): already exists")
+    }
+    guard let selfExe = Bundle.main.executableURL?.path else {
+        die("could not resolve vm-tr executable path")
+    }
+
+    let tmpDir = "/tmp/vmtr-mv-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+
+    struct BranchResult {
+        var index: Int
+        var path: String
+        var command: String
+        var exitCode: Int32
+        var elapsedSec: Double
+        var output: String
+    }
+
+    var results = [BranchResult](repeating: BranchResult(index: 0, path: "", command: "", exitCode: -1, elapsedSec: 0, output: ""), count: cmds.count)
+    let resLock = NSLock()
+    let group = DispatchGroup()
+    let wallStart = Date()
+
+    print("vm-tr multiverse: forking \(cmds.count) CoW Linux VMs from \(baseFile)...")
+
+    for idx in 0..<cmds.count {
+        group.enter()
+        let cmdStr = cmds[idx]
+        let bPath = "\(tmpDir)/branch-\(idx + 1).vmtr"
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { group.leave() }
+            let t0 = Date()
+            var localErr = [CChar](repeating: 0, count: 256)
+            var cow: Int32 = 0
+            if vmtr_branch(baseFile, bPath, nil, &cow, &localErr, localErr.count) != 0 {
+                let msg = String(cString: localErr)
+                resLock.lock()
+                results[idx] = BranchResult(index: idx + 1, path: bPath, command: cmdStr, exitCode: 127, elapsedSec: Date().timeIntervalSince(t0), output: "branch error: \(msg)")
+                resLock.unlock()
+                return
+            }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: selfExe)
+            var pArgs = ["run", bPath, "--headless", "--cpus", "\(cpus)", "--memory", "\(memoryMB)"]
+            if let k = kernelOpt { pArgs += ["--kernel", k] }
+            if let r = initrdOpt { pArgs += ["--initrd", r] }
+            proc.arguments = pArgs
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+
+            do {
+                try proc.run()
+            } catch {
+                resLock.lock()
+                results[idx] = BranchResult(index: idx + 1, path: bPath, command: cmdStr, exitCode: 127, elapsedSec: Date().timeIntervalSince(t0), output: "spawn error: \(error.localizedDescription)")
+                resLock.unlock()
+                return
+            }
+
+            // Wait until guest rootfs + vmtr-agent are ready (exec true == 0)
+            var ready = false
+            for _ in 0..<200 {
+                if !proc.isRunning { break }
+                if let (rc, _) = execControl(bPath, command: "test -f /etc/hostname", streamToStdout: false), rc == 0 {
+                    ready = true
+                    break
+                }
+                usleep(50_000)
+            }
+
+            var code: Int32 = 127
+            var outStr = "VM failed to become ready"
+            if ready, let (rc, outData) = execControl(bPath, command: cmdStr, streamToStdout: false) {
+                code = rc
+                outStr = String(data: outData, encoding: .utf8) ?? ""
+            }
+
+            _ = sendControl(bPath, command: "STOP")
+            proc.waitUntilExit()
+
+            let elapsed = Date().timeIntervalSince(t0)
+            resLock.lock()
+            results[idx] = BranchResult(index: idx + 1, path: bPath, command: cmdStr, exitCode: code, elapsedSec: elapsed, output: outStr)
+            resLock.unlock()
+        }
+    }
+
+    group.wait()
+    let wallElapsed = Date().timeIntervalSince(wallStart)
+
+    let winnerIdx = results.firstIndex(where: { $0.exitCode == 0 })
+    print("")
+    print("BRANCH   EXIT  TIME    RESULT")
+    for (idx, r) in results.enumerated() {
+        let bCol = "#\(r.index)".padding(toLength: 8, withPad: " ", startingAt: 0)
+        let eCol = "\(r.exitCode)".padding(toLength: 5, withPad: " ", startingAt: 0)
+        let tCol = String(format: "%.2fs", r.elapsedSec).padding(toLength: 7, withPad: " ", startingAt: 0)
+        let firstLine = r.output
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "\n", maxSplits: 1)
+            .first.map(String.init) ?? ""
+        let tag = (winnerIdx == idx) ? "  [WINNER]" : ""
+        print("\(bCol) \(eCol) \(tCol) \(firstLine)\(tag)")
+    }
+    print(String(format: "\ncompleted %d isolated VMs in %.2fs wall time", results.count, wallElapsed))
+
+    if let dst = keepWinner {
+        if let wIdx = winnerIdx {
+            let w = results[wIdx]
+            var cow: Int32 = 0
+            if vmtr_branch(w.path, dst, nil, &cow, &errBuf, errBuf.count) != 0 {
+                die(String(cString: errBuf))
+            }
+            print("kept winner #\(w.index) -> \(dst) (\(cow != 0 ? "copy-on-write" : "copied"))")
+        } else {
+            fputs("vm-tr multiverse: no branch exited 0; \(dst) not created\n", stderr)
+        }
+    }
+
+    exit(winnerIdx != nil ? 0 : 1)
 
 case "run":
     let file = args[2]

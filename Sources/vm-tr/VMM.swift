@@ -181,18 +181,134 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             while let self = self, self.ctlFD >= 0 {
                 let cfd = accept(self.ctlFD, nil, nil)
                 if cfd < 0 { break }
-                self.handleControlClient(cfd)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    self.handleControlClient(cfd)
+                }
+            }
+        }
+    }
+
+    private func readExactFD(_ fd: Int32, _ buf: UnsafeMutablePointer<UInt8>, _ count: Int) -> Bool {
+        var off = 0
+        while off < count {
+            let r = read(fd, buf.advanced(by: off), count - off)
+            if r < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if r == 0 { return false }
+            off += r
+        }
+        return true
+    }
+
+    private func writeExactFD(_ fd: Int32, _ buf: UnsafePointer<UInt8>, _ count: Int) -> Bool {
+        var off = 0
+        while off < count {
+            let w = write(fd, buf.advanced(by: off), count - off)
+            if w < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if w == 0 { return false }
+            off += w
+        }
+        return true
+    }
+
+    private func handleExecClient(_ cfd: Int32, command: String) {
+        let cmdBytes = Array(command.utf8)
+        guard cmdBytes.count > 0 && cmdBytes.count <= 65535 else {
+            var endFrame: [UInt8] = [0x00, 1, 0x00]
+            _ = writeExactFD(cfd, &endFrame, 3)
+            close(cfd)
+            return
+        }
+        vmQueue.async {
+            guard let sockDev = self.vm.socketDevices.first as? VZVirtioSocketDevice else {
+                var endFrame: [UInt8] = [0x00, 127, 0x00]
+                _ = self.writeExactFD(cfd, &endFrame, 3)
                 close(cfd)
+                return
+            }
+            sockDev.connect(toPort: 10810) { result in
+                switch result {
+                case .failure:
+                    var endFrame: [UInt8] = [0x00, 127, 0x00]
+                    _ = self.writeExactFD(cfd, &endFrame, 3)
+                    close(cfd)
+                case .success(let conn):
+                    let vfd = dup(conn.fileDescriptor)
+                    guard vfd >= 0 else {
+                        var endFrame: [UInt8] = [0x00, 127, 0x00]
+                        _ = self.writeExactFD(cfd, &endFrame, 3)
+                        close(cfd)
+                        return
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        defer {
+                            withExtendedLifetime(conn) {
+                                close(vfd)
+                                close(cfd)
+                            }
+                        }
+                        var hdr: [UInt8] = [
+                            0x04, 0x00,
+                            UInt8((cmdBytes.count >> 8) & 0xff),
+                            UInt8(cmdBytes.count & 0xff)
+                        ]
+                        var ack: UInt8 = 1
+                        guard self.writeExactFD(vfd, &hdr, 4),
+                              cmdBytes.withUnsafeBufferPointer({ self.writeExactFD(vfd, $0.baseAddress!, cmdBytes.count) }),
+                              self.readExactFD(vfd, &ack, 1),
+                              ack == 0 else {
+                            var endFrame: [UInt8] = [0x00, 127, 0x00]
+                            _ = self.writeExactFD(cfd, &endFrame, 3)
+                            return
+                        }
+                        var fhdr = [UInt8](repeating: 0, count: 3)
+                        var payload = [UInt8](repeating: 0, count: 65536)
+                        while self.readExactFD(vfd, &fhdr, 3) {
+                            if fhdr[0] == 0x01 {
+                                let len = (Int(fhdr[1]) << 8) | Int(fhdr[2])
+                                guard len <= payload.count, self.readExactFD(vfd, &payload, len) else { break }
+                                if !self.writeExactFD(cfd, &fhdr, 3) || !self.writeExactFD(cfd, &payload, len) {
+                                    break
+                                }
+                            } else if fhdr[0] == 0x00 {
+                                _ = self.writeExactFD(cfd, &fhdr, 3)
+                                break
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
     private func handleControlClient(_ cfd: Int32) {
-        var buf = [UInt8](repeating: 0, count: 512)
-        let n = read(cfd, &buf, buf.count - 1)
-        guard n > 0 else { return }
-        let line = String(bytes: buf[0..<n], encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var data = Data()
+        var tmp = [UInt8](repeating: 0, count: 4096)
+        while data.count < 65536 {
+            let n = read(cfd, &tmp, tmp.count)
+            if n <= 0 { break }
+            data.append(tmp, count: n)
+            if tmp[0..<n].contains(0x0a) { break }
+        }
+        guard !data.isEmpty,
+              let rawLine = String(data: data, encoding: .utf8) else {
+            close(cfd)
+            return
+        }
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.hasPrefix("EXEC ") {
+            let cmdStr = String(line.dropFirst(5))
+            handleExecClient(cfd, command: cmdStr)
+            return
+        }
+        defer { close(cfd) }
         let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
         guard let cmd = parts.first else { return }
 

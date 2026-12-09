@@ -8,7 +8,8 @@
 - **Instant copy-on-write branching:** Clone a VM into independent branches in milliseconds (`vm-tr branch`, using APFS `clonefile()`).
 - **Built-in time travel:** Take named snapshots (`vm-tr mark`), rewind to any earlier root (`vm-tr set-head`), and keep newer roots intact.
 - **No 2-VM cap:** Apple's 2-VM limit applies only to macOS guests; Linux guests have no framework limit (run 10–20+ headless VMs concurrently).
-- **Transparent port forwarding & clean shutdown:** A tiny static `vmtr-agent` baked into `initrd.img` handles `--port HOST:GUEST` forwarding and graceful `vm-tr stop`—zero extra binaries required inside your guest rootfs.
+- **Transparent port forwarding, zero-SSH exec, & clean shutdown:** A tiny static `vmtr-agent` baked into `initrd.img` handles `--port HOST:GUEST` forwarding, `vm-tr exec` over `vsock` (with exact exit codes), and graceful `vm-tr stop`—zero extra binaries required inside your guest rootfs.
+- **Speculative multiverse execution (`vm-tr multiverse`):** Fork N isolated Linux VMs in parallel (~1 ms CoW clone), run competing commands or AI-agent trajectories simultaneously, and keep only the winning universe's `.vmtr` disk.
 - **Zero lock-in:** Import any raw ext4 disk image (`vm-tr import`) and export any root back to raw (`vm-tr export`).
 
 ---
@@ -120,6 +121,25 @@ $BIN run guest/app.vmtr \
   --port 5433:5432 --port 8080:80
 ```
 
+### 5. Zero-SSH `exec` & Parallel CoW `multiverse`
+
+Run any command inside a running VM over `vsock` (no SSH daemon or keys needed):
+
+```bash
+vm-tr exec dev.vmtr -- uname -a
+```
+
+Or fork **N isolated Linux VMs in parallel**, run competing commands/strategies simultaneously, and keep only the winning universe's disk state (`--keep-winner`):
+
+```bash
+vm-tr multiverse dev.vmtr --keep-winner winner.vmtr \
+  -c "echo 'try A: reckless' && rm -f /etc/hostname && exit 1" \
+  -c "echo 'try B: clean fix' && echo FIXED > /root/solution.txt && sync" \
+  -c "echo 'try C: wrong path' && exit 2"
+# completed 3 isolated VMs in ~2.7s wall time
+# kept winner #2 -> winner.vmtr (copy-on-write)
+```
+
 ---
 
 ## Examples
@@ -136,6 +156,8 @@ $BIN run guest/app.vmtr \
 | `vm-tr import RAW.img FILE` | Pack a raw disk image into `.vmtr` (skips zero blocks, marks `imported`). |
 | `vm-tr export FILE RAW.img [GEN\|MARK]` | Export the head root (or a specific generation/mark) to a sparse raw image. |
 | `vm-tr run FILE [OPTIONS]` | Boot the VM (auto-discovers bundled `--kernel`/`--initrd`; supports `--cpus`, `--memory`, `--port H:G`, `--headless`, `--cmdline`, `--restore-state`). |
+| `vm-tr exec FILE [--] CMD...` | Execute a command inside a running VM over `vsock` (streams output and propagates exit code, zero SSH). |
+| `vm-tr multiverse FILE [OPTIONS] (-c CMD)...` | Fork N parallel CoW VMs, run competing commands simultaneously, print scoreboard, and optionally `--keep-winner DST`. |
 | `vm-tr status FILE` | Show running/stopped state (and PID), head root/mark, root count, and on-disk vs. apparent size. |
 | `vm-tr mark FILE NAME [--with-ram]` | Commit a named immutable root (live via control socket if running, or offline). |
 | `vm-tr stop FILE` | Gracefully shut down a running VM and commit a final root. |
