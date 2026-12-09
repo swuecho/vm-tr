@@ -518,7 +518,19 @@ case "exec":
     var cmdStart = 3
     if args[cmdStart] == "--" { cmdStart += 1 }
     if cmdStart >= args.count { die("usage: vm-tr exec FILE [--] COMMAND...") }
-    let command = args[cmdStart..<args.count].joined(separator: " ")
+    let cmdArgs = Array(args[cmdStart..<args.count])
+    let command: String
+    if cmdArgs.count == 1 {
+        command = cmdArgs[0]
+    } else {
+        command = cmdArgs.map { arg -> String in
+            if arg.isEmpty { return "''" }
+            let safe = arg.allSatisfy { c in
+                c.isLetter || c.isNumber || "-_./:@%+=,".contains(c)
+            }
+            return safe ? arg : "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }.joined(separator: " ")
+    }
     guard let (code, _) = execControl(file, command: command, streamToStdout: true) else {
         die("\(file) is not running (or agent unavailable)")
     }
