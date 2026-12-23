@@ -55,6 +55,7 @@ typedef struct VmtrHead
 
 #define VMTR_ROOT_MARK		0x1u
 #define VMTR_ROOT_HAS_STATE	0x2u
+#define VMTR_ROOT_AUTOSAVE	0x4u	/* saved by a flush, not by a stop or a mark */
 
 typedef struct VmtrRoot
 {

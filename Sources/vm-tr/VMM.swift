@@ -85,6 +85,8 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
     private var ctlPath: String?
     private let loopback = HostLoopback()
     private var clockTimer: DispatchSourceTimer?
+    private let saveQueue = DispatchQueue(label: "vmtr.autosave")
+    private var saveTimer: DispatchSourceTimer?
     private var fwdFDs: [Int32] = []
     private var origTermios = termios()
     private var rawModeEnabled = false
@@ -121,6 +123,8 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
             ctlFD = -1
         }
         if let ctlPath = ctlPath { unlink(ctlPath) }
+        saveTimer?.cancel()
+        saveQueue.sync {} // a save under way still uses the store
         if let store = store { vmtr_close(store) }
     }
 
@@ -546,9 +550,11 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
     }
 
     private func installSignalHandlers() {
-        var sigs: [Int32] = [SIGTERM]
-        if cfg.headless { sigs.append(SIGINT) }
-        for sig in sigs {
+        var hup = sigaction()
+        sigaction(SIGHUP, nil, &hup)
+        let startedWithNohup = unsafeBitCast(hup.__sigaction_u.__sa_handler, to: Int.self) == 1 // SIG_IGN
+        // SIGHUP: the terminal window was closed. SIGINT: Ctrl-C, unless the guest's console gets it.
+        for sig in [SIGTERM, SIGINT] + (startedWithNohup ? [] : [SIGHUP]) {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: vmQueue)
             src.setEventHandler { [weak self] in
@@ -617,9 +623,10 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         }
     }
 
-    /// Pauses the VM, flushes disk, optionally saves VM RAM state, commits an
+    /// Has the guest write out its files, pauses the VM, optionally saves VM RAM state, commits an
     /// immutable CoW root in .vmtr, and resumes the VM.
     private func performLiveSnapshot(mark: String, withRam: Bool) -> String {
+        let synced = syncGuest(timeout: 15)
         let sem = DispatchSemaphore(value: 0)
         var result = "ERR snapshot failed\n"
 
@@ -643,7 +650,7 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
                         rc = vmtr_commit(self.store, mark, nil, 0, &gen, &errBuf, errBuf.count)
                     }
                     if rc == 0 {
-                        result = "OK root \(gen)\n"
+                        result = "OK root \(gen)" + (synced ? "\n" : " (the guest did not sync: its latest writes may be missing)\n")
                     } else {
                         result = "ERR commit: \(String(cString: errBuf))\n"
                     }
@@ -740,6 +747,39 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
         }
     }
 
+    /// Saves the disk's block map when the guest pauses writing, and at least every second while it goes on,
+    /// so that this process may die without taking the session along. A guest that sends flushes gets each
+    /// one saved at once; initrds up to 0.5.1 send none.
+    private func startAutosave() {
+        guard let store = store else { return }
+        let timer = DispatchSource.makeTimerSource(queue: saveQueue)
+        var seen = vmtr_write_count(store)
+        var ticks = 0
+        var failing = false
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(50))
+        timer.setEventHandler {
+            let now = vmtr_write_count(store)
+            ticks += 1
+            guard now == seen || ticks >= 4 else { seen = now; return }
+            seen = now
+            ticks = 0
+            var errBuf = [CChar](repeating: 0, count: 256)
+            let failed = vmtr_autosave(store, &errBuf, errBuf.count) != 0
+            if failed && !failing { fputs("vm-tr: cannot save the disk: \(String(cString: errBuf))\n", stderr) }
+            failing = failed
+        }
+        timer.resume()
+        saveTimer = timer
+    }
+
+    /// Has the guest write its cached files to the disk. False if it did not within `timeout` seconds.
+    private func syncGuest(timeout: Int) -> Bool {
+        guard let vmtrPath = cfg.vmtrPath else { return true }
+        let command = "sync || /bin/busybox sync || /sbin/vmtr/busybox sync"
+        guard let (code, _) = execControl(vmtrPath, command: command, streamToStdout: false, timeout: timeout) else { return false }
+        return code == 0
+    }
+
     /// The guest's clock stands still while the Mac sleeps. Sends the Mac's time every 10 s, and within
     /// about a second of the wall clock moving against uptime (a wake, or a changed clock).
     private func startClockSync() {
@@ -796,6 +836,7 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
                 if self.cfg.hostLoopback { self.loopback.listen(on: sockDev) }
             }
             self.startClockSync()
+            self.startAutosave()
 
             if self.cfg.restoreState, let store = self.store {
                 var ptr: UnsafeMutablePointer<UInt8>?
@@ -840,6 +881,15 @@ final class VTRunner: NSObject, VZVirtualMachineDelegate {
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         restoreTerminal()
         fputs("\nvm-tr: VM stopped with error: \(error.localizedDescription)\n", stderr)
+        var gen: UInt64 = 0
+        var errBuf = [CChar](repeating: 0, count: 256)
+        if let store = store {
+            if vmtr_commit(store, "", nil, 0, &gen, &errBuf, errBuf.count) == 0 {
+                fputs("vm-tr: committed root \(gen)\n", stderr)
+            } else {
+                fputs("vm-tr: cannot save the disk: \(String(cString: errBuf))\n", stderr)
+            }
+        }
         cleanup()
         exit(1)
     }

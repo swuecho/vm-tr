@@ -2,11 +2,13 @@
  * test_vmtr.c — unit & integration tests for vmtr_store and vmtr_nbd.
  */
 #include <assert.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "vmtr_nbd.h"
@@ -303,10 +305,245 @@ test_nbd_loopback(void)
 	printf("PASS: test_nbd_loopback\n");
 }
 
+static void
+corrupt_byte(const char *path, off_t off)
+{
+	int			fd = open(path, O_RDWR);
+	uint8_t		b;
+
+	assert(fd >= 0 && pread(fd, &b, 1, off) == 1);
+	b ^= 1;
+	assert(pwrite(fd, &b, 1, off) == 1);
+	close(fd);
+}
+
+static VmtrHead
+newest_head(const char *path, int *slot)
+{
+	int			fd = open(path, O_RDONLY);
+	VmtrHead	h[2];
+
+	assert(fd >= 0);
+	for (int i = 0; i < 2; i++)
+		assert(pread(fd, &h[i], sizeof(h[i]), i * 8192) == (ssize_t) sizeof(h[i]));
+	close(fd);
+	*slot = h[1].seq > h[0].seq;
+	return h[*slot];
+}
+
+#define CRASH_BLKS	256				/* 2 MB disk */
+#define CRASH_MARKS	6
+
+/* Closing without a commit is what a killed process leaves behind. */
+static void
+test_flush_survives_crash(void)
+{
+	const char *path = "/tmp/test_vmtr_crash.vmtr";
+	static uint8_t disk[CRASH_BLKS * 8192], saved[CRASH_BLKS * 8192], before[CRASH_BLKS * 8192],
+				got[CRASH_BLKS * 8192], marks[CRASH_MARKS][CRASH_BLKS * 8192];
+	uint8_t		buf[3 * 8192];
+	char		err[256],
+				name[16];
+	int			nmarks = 0;
+
+	unlink(path);
+	assert(vmtr_create(path, sizeof(disk), err, sizeof(err)) == 0);
+	VmtrStore  *s = vmtr_open(path, 0, err, sizeof(err));
+
+	assert(s != NULL);
+	srandom(7);
+	for (int step = 1; step <= 6000; step++)
+	{
+		size_t		len = 1 + (size_t) random() % sizeof(buf);
+		size_t		off = (size_t) random() % (sizeof(disk) - len);
+		int			what = (int) (random() % 100);
+
+		if (what < 70)
+		{
+			memset(buf, (int) (random() % 255) + 1, len);
+			assert(vmtr_write(s, off, buf, len) == 0);
+			memcpy(disk + off, buf, len);
+		}
+		else if (what < 85)
+		{
+			assert(vmtr_zero(s, off, len) == 0);
+			memset(disk + off, 0, len);
+		}
+		else
+		{
+			memcpy(before, saved, sizeof(disk));
+			memcpy(saved, disk, sizeof(disk));
+			if (what < 92)
+				assert(vmtr_flush(s) == 0);
+			else
+				assert(vmtr_autosave(s, err, sizeof(err)) == 0);
+		}
+		if (step % 900 == 0 && nmarks < CRASH_MARKS)
+		{
+			snprintf(name, sizeof(name), "m%d", nmarks);
+			assert(vmtr_commit(s, name, NULL, 0, NULL, err, sizeof(err)) == 0);
+			memcpy(marks[nmarks++], disk, sizeof(disk));
+			memcpy(before, saved, sizeof(disk));
+			memcpy(saved, disk, sizeof(disk));
+		}
+		if (step % 200 == 100)
+		{
+			VmtrFsckResult f;
+
+			vmtr_close(s);
+			assert(vmtr_fsck(path, &f, err, sizeof(err)) == 0 && f.problems == 0);
+			s = vmtr_open(path, 0, err, sizeof(err));
+			assert(s != NULL && vmtr_read(s, 0, got, sizeof(got)) == 0);
+			assert(memcmp(got, saved, sizeof(got)) == 0);
+			memcpy(disk, saved, sizeof(disk));
+		}
+	}
+
+	/* Every mark is as it was, however often blocks were reused since. */
+	vmtr_close(s);
+	for (int i = 0; i < nmarks; i++)
+	{
+		const char *b = "/tmp/test_vmtr_crash_mark.vmtr";
+
+		snprintf(name, sizeof(name), "m%d", i);
+		unlink(b);
+		assert(vmtr_branch(path, b, name, NULL, err, sizeof(err)) == 0);
+		s = vmtr_open(b, 1, err, sizeof(err));
+		assert(s != NULL && vmtr_read(s, 0, got, sizeof(got)) == 0);
+		assert(memcmp(got, marks[i], sizeof(got)) == 0);
+		vmtr_close(s);
+		unlink(b);
+	}
+
+	/* A torn header write leaves the save before it, whole. */
+	s = vmtr_open(path, 0, err, sizeof(err));
+	for (int i = 0; i < 50; i++)
+	{
+		memset(buf, i + 1, 8192);
+		assert(vmtr_write(s, (uint64_t) (i % 5) * 8192, buf, 8192) == 0);
+		memcpy(before, saved, sizeof(disk));
+		assert(vmtr_flush(s) == 0);
+		assert(vmtr_read(s, 0, saved, sizeof(saved)) == 0);
+	}
+	assert(vmtr_write(s, 0, buf, 8192) == 0);	/* must not touch either save */
+	vmtr_close(s);
+	int			slot;
+
+	(void) newest_head(path, &slot);
+	corrupt_byte(path, slot * 8192 + 40);
+	s = vmtr_open(path, 0, err, sizeof(err));
+	assert(s != NULL && vmtr_read(s, 0, got, sizeof(got)) == 0);
+	assert(memcmp(got, before, sizeof(got)) == 0);
+	vmtr_close(s);
+	unlink(path);
+	printf("PASS: test_flush_survives_crash\n");
+}
+
+static void
+test_autosaves_reuse_space(void)
+{
+	const char *path = "/tmp/test_vmtr_reuse.vmtr";
+	char		err[256];
+	uint8_t		buf[8192];
+	int			slot;
+
+	unlink(path);
+	assert(vmtr_create(path, 16 * 1024 * 1024, err, sizeof(err)) == 0);
+	VmtrStore  *s = vmtr_open(path, 0, err, sizeof(err));
+
+	assert(s != NULL);
+	for (int i = 0; i < 1500; i++)
+	{
+		memset(buf, i, sizeof(buf));
+		assert(vmtr_write(s, (uint64_t) (i % 10) * 8192, buf, sizeof(buf)) == 0);
+		assert(vmtr_autosave(s, err, sizeof(err)) == 0);
+	}
+	assert(vmtr_nroots(s) == 2);
+	assert(newest_head(path, &slot).file_hwm < 60);
+	assert(vmtr_commit(s, "end", NULL, 0, NULL, err, sizeof(err)) == 0);
+	assert(vmtr_nroots(s) == 2);	/* the autosave root is gone */
+	vmtr_close(s);
+	unlink(path);
+	printf("PASS: test_autosaves_reuse_space\n");
+}
+
+static void
+test_gc_keeps_damaged_file(void)
+{
+	const char *path = "/tmp/test_vmtr_damaged.vmtr";
+	char		err[256];
+	uint8_t		buf[8192];
+	struct stat a,
+				b;
+	int			slot;
+
+	unlink(path);
+	assert(vmtr_create(path, 16 * 1024 * 1024, err, sizeof(err)) == 0);
+	VmtrStore  *s = vmtr_open(path, 0, err, sizeof(err));
+
+	assert(s != NULL);
+	for (int i = 0; i < 200; i++)
+	{
+		memset(buf, i + 1, sizeof(buf));
+		assert(vmtr_write(s, (uint64_t) i * 8192, buf, sizeof(buf)) == 0);
+	}
+	assert(vmtr_commit(s, "good", NULL, 0, NULL, err, sizeof(err)) == 0);
+	vmtr_close(s);
+
+	VmtrHead	h = newest_head(path, &slot);
+	uint32_t	damaged[2] = {h.root_list, h.head_root};
+
+	assert(stat(path, &a) == 0);
+	for (int i = 0; i < 2; i++)
+	{
+		corrupt_byte(path, (off_t) damaged[i] * 8192 + 100);
+		assert(vmtr_gc(path, NULL, err, sizeof(err)) != 0);
+		assert(stat(path, &b) == 0 && b.st_size == a.st_size && b.st_blocks == a.st_blocks);
+		corrupt_byte(path, (off_t) damaged[i] * 8192 + 100);
+	}
+	assert(vmtr_gc(path, NULL, err, sizeof(err)) == 0);
+	s = vmtr_open(path, 1, err, sizeof(err));
+	assert(s != NULL && vmtr_read(s, 199 * 8192, buf, sizeof(buf)) == 0 && buf[0] == 200);
+	vmtr_close(s);
+	unlink(path);
+	printf("PASS: test_gc_keeps_damaged_file\n");
+}
+
+static void
+test_out_of_range(void)
+{
+	const char *path = "/tmp/test_vmtr_range.vmtr";
+	const uint64_t size = 1024 * 1024;
+	const uint64_t bad[] = {UINT64_MAX - 4095, UINT64_MAX, size - 4095, size, size + 8192};
+	char		err[256];
+	uint8_t		buf[4096] = {1};
+
+	unlink(path);
+	assert(vmtr_create(path, size, err, sizeof(err)) == 0);
+	VmtrStore  *s = vmtr_open(path, 0, err, sizeof(err));
+
+	assert(s != NULL);
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+	{
+		assert(vmtr_read(s, bad[i], buf, sizeof(buf)) < 0);
+		assert(vmtr_write(s, bad[i], buf, sizeof(buf)) < 0);
+		assert(vmtr_trim(s, bad[i], sizeof(buf)) < 0);
+		assert(vmtr_zero(s, bad[i], sizeof(buf)) < 0);
+	}
+	assert(vmtr_write(s, size - 4096, buf, sizeof(buf)) == 0);
+	vmtr_close(s);
+	unlink(path);
+	printf("PASS: test_out_of_range\n");
+}
+
 int
 main(void)
 {
 	test_cow_and_gc();
+	test_out_of_range();
+	test_gc_keeps_damaged_file();
+	test_autosaves_reuse_space();
+	test_flush_survives_crash();
 	test_nbd_loopback();
 	printf("ALL CVMtr TESTS PASSED!\n");
 	return 0;

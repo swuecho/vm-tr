@@ -27,6 +27,13 @@
 
 #include "vmtr_store.h"
 
+typedef struct BlkList
+{
+	uint32_t   *v;
+	size_t		n;
+	size_t		cap;
+} BlkList;
+
 struct VmtrStore
 {
 	int			fd;
@@ -38,13 +45,28 @@ struct VmtrStore
 	uint64_t	disk_blocks;
 	uint32_t	nmaps;
 	uint32_t   *map;			/* logical block -> physical block (0 = sparse) */
-	uint8_t    *owned;			/* bitset: 1 if block allocated in current gen */
+	uint8_t    *owned;			/* bitset: 1 if block allocated since the last saved header */
 	uint32_t   *map_blks;		/* committed VmtrMap block per map group */
 	uint8_t    *dirty_map;		/* 1 if map group changed since head root */
 	uint32_t	hwm;			/* next physical block to allocate */
-	uint32_t   *free_blks;		/* reusable freed blocks */
-	size_t		nfree;
-	size_t		cap_free;
+	int			dirty;			/* written or trimmed since the last saved header */
+	int			in_drive_cache;	/* the last header may not have reached the drive's medium */
+	uint64_t	writes;			/* writes and trims so far */
+
+	/*
+	 * Autosaves: a flush saves the block map as a root that the next save replaces, so blocks that
+	 * only an autosave used come back. They wait until two newer headers are saved: then neither
+	 * header slot leads to them.
+	 */
+	uint32_t	auto_blk;		/* this session's autosave root (0: none) */
+	uint32_t	auto_prev;		/* head root before it */
+	uint8_t    *fresh;			/* bitset by physical block: allocated since the last kept root */
+	size_t		fresh_bytes;
+	BlkList		meta;			/* replaceable blocks of the last saved header */
+	BlkList		new_meta;		/* the same for the header being saved */
+	BlkList		retired;		/* no longer used since the last saved header */
+	BlkList		cooling;		/* no longer used since the header before it */
+	BlkList		free;			/* reusable */
 };
 
 static void
@@ -76,6 +98,17 @@ full_fsync(int fd)
 		return 0;
 #endif
 	return fsync(fd);
+}
+
+/* What was written before reaches the drive before what is written after; cheaper than waiting for it. */
+static int
+barrier_fsync(int fd)
+{
+#if defined(__APPLE__) && defined(F_BARRIERFSYNC)
+	if (fcntl(fd, F_BARRIERFSYNC) == 0)
+		return 0;
+#endif
+	return full_fsync(fd);
 }
 
 static int
@@ -147,12 +180,68 @@ read_best_head(int fd, VmtrHead *out_head, int *out_slot)
 	return 0;
 }
 
+/* Out of memory only leaves the block unused until the next gc. */
+static void
+blk_push(BlkList *l, uint32_t blk)
+{
+	if (l->n == l->cap)
+	{
+		size_t		cap = l->cap ? l->cap * 2 : 256;
+		uint32_t   *v = realloc(l->v, cap * sizeof(uint32_t));
+
+		if (!v)
+			return;
+		l->v = v;
+		l->cap = cap;
+	}
+	l->v[l->n++] = blk;
+}
+
+static void
+blk_move(BlkList *to, BlkList *from)
+{
+	for (size_t i = 0; i < from->n; i++)
+		blk_push(to, from->v[i]);
+	from->n = 0;
+}
+
 static uint32_t
 alloc_blk(VmtrStore *s)
 {
-	if (s->nfree > 0)
-		return s->free_blks[--s->nfree];
-	return s->hwm++;
+	uint32_t	blk = s->free.n > 0 ? s->free.v[--s->free.n] : s->hwm++;
+	size_t		need = (size_t) blk / 8 + 1;
+
+	if (need > s->fresh_bytes)
+	{
+		size_t		size = need * 2 + 4096;
+		uint8_t    *bits = realloc(s->fresh, size);
+
+		if (!bits)
+			return blk;			/* counts as kept: never reused */
+		memset(bits + s->fresh_bytes, 0, size - s->fresh_bytes);
+		s->fresh = bits;
+		s->fresh_bytes = size;
+	}
+	s->fresh[blk >> 3] |= (uint8_t) (1u << (blk & 7));
+	return blk;
+}
+
+/* A block the current map no longer uses. One that a kept root may use stays. */
+static void
+retire_blk(VmtrStore *s, uint32_t blk)
+{
+	if (blk != 0 && (size_t) blk / 8 < s->fresh_bytes && (s->fresh[blk >> 3] >> (blk & 7)) & 1)
+		blk_push(&s->retired, blk);
+}
+
+/* For blocks that the next saved header replaces. */
+static uint32_t
+alloc_meta(VmtrStore *s)
+{
+	uint32_t	blk = alloc_blk(s);
+
+	blk_push(&s->new_meta, blk);
+	return blk;
 }
 
 static uint32_t
@@ -205,7 +294,7 @@ write_stream_raw(int fd, uint32_t *hwm, const void *data, size_t len,
 
 static int
 write_stream_store(VmtrStore *s, const void *data, size_t len,
-				   uint64_t gen, uint32_t *out_first)
+				   uint64_t gen, int replaceable, uint32_t *out_first)
 {
 	const uint8_t *p = (const uint8_t *) data;
 	size_t		nblks;
@@ -222,7 +311,7 @@ write_stream_store(VmtrStore *s, const void *data, size_t len,
 	if (!blks)
 		return -1;
 	for (size_t i = 0; i < nblks; i++)
-		blks[i] = alloc_blk(s);
+		blks[i] = replaceable ? alloc_meta(s) : alloc_blk(s);
 	for (size_t i = 0; i < nblks; i++)
 	{
 		VmtrStream *st = (VmtrStream *) buf;
@@ -292,6 +381,15 @@ fail:
 	free(out);
 	*out_len = SIZE_MAX;
 	return NULL;
+}
+
+/* offset + len may wrap around: both come from the guest. */
+static inline int
+in_disk(const VmtrStore *s, uint64_t offset, size_t len)
+{
+	uint64_t	size = s->disk_blocks * VMTR_BLCKSZ;
+
+	return offset <= size && len <= size - offset;
 }
 
 static inline int
@@ -391,7 +489,7 @@ mark_reachable(int fd, const VmtrHead *head, uint8_t *bits, uint32_t *problems)
 		}
 
 		/* Mark dir -> map -> data blocks. */
-		if (root.dir_blk != 0 && !bit_get(bits, root.dir_blk))
+		if (root.dir_blk != 0 && (root.dir_blk >= hwm || !bit_get(bits, root.dir_blk)))
 		{
 			uint8_t		dbuf[VMTR_BLCKSZ];
 			VmtrDir    *dir = (VmtrDir *) dbuf;
@@ -410,7 +508,7 @@ mark_reachable(int fd, const VmtrHead *head, uint8_t *bits, uint32_t *problems)
 				{
 					uint32_t	mblk = dir->ptr[m];
 
-					if (mblk == 0 || bit_get(bits, mblk))
+					if (mblk == 0 || (mblk < hwm && bit_get(bits, mblk)))
 						continue;
 					if (mblk < 2 || mblk >= hwm ||
 						pread_blk(fd, mblk, buf) < 0 || !vmtr_valid(buf, VMTR_KIND_MAP))
@@ -446,7 +544,7 @@ mark_reachable(int fd, const VmtrHead *head, uint8_t *bits, uint32_t *problems)
 					uint8_t		cbuf[VMTR_BLCKSZ];
 					VmtrDir    *cd = (VmtrDir *) cbuf;
 
-					if (cblk == 0 || bit_get(bits, cblk))
+					if (cblk == 0 || (cblk < hwm && bit_get(bits, cblk)))
 						continue;
 					if (cblk < 2 || cblk >= hwm ||
 						pread_blk(fd, cblk, cbuf) < 0 || !vmtr_valid(cbuf, VMTR_KIND_DIR))
@@ -460,7 +558,7 @@ mark_reachable(int fd, const VmtrHead *head, uint8_t *bits, uint32_t *problems)
 					{
 						uint32_t	mblk = cd->ptr[m];
 
-						if (mblk == 0 || bit_get(bits, mblk))
+						if (mblk == 0 || (mblk < hwm && bit_get(bits, mblk)))
 							continue;
 						if (mblk < 2 || mblk >= hwm ||
 							pread_blk(fd, mblk, buf) < 0 || !vmtr_valid(buf, VMTR_KIND_MAP))
@@ -731,7 +829,12 @@ vmtr_close(VmtrStore *s)
 	free(s->owned);
 	free(s->map_blks);
 	free(s->dirty_map);
-	free(s->free_blks);
+	free(s->fresh);
+	free(s->meta.v);
+	free(s->new_meta.v);
+	free(s->retired.v);
+	free(s->cooling.v);
+	free(s->free.v);
 	free(s);
 }
 
@@ -759,7 +862,7 @@ vmtr_read(VmtrStore *s, uint64_t offset, void *buf, size_t len)
 	uint8_t    *dst = (uint8_t *) buf;
 	uint8_t		pbuf[VMTR_BLCKSZ];
 
-	if (offset + len > s->disk_blocks * VMTR_BLCKSZ)
+	if (!in_disk(s, offset, len))
 		return -1;
 	pthread_rwlock_rdlock(&s->lock);
 	while (len > 0)
@@ -805,9 +908,11 @@ vmtr_write(VmtrStore *s, uint64_t offset, const void *buf, size_t len)
 	const uint8_t *src = (const uint8_t *) buf;
 	uint8_t		pbuf[VMTR_BLCKSZ];
 
-	if (s->read_only || offset + len > s->disk_blocks * VMTR_BLCKSZ)
+	if (s->read_only || !in_disk(s, offset, len))
 		return -1;
 	pthread_rwlock_wrlock(&s->lock);
+	s->dirty = 1;
+	s->writes++;
 	while (len > 0)
 	{
 		uint64_t	lblk = offset / VMTR_BLCKSZ;
@@ -847,6 +952,7 @@ vmtr_write(VmtrStore *s, uint64_t offset, const void *buf, size_t len)
 				return -1;
 			}
 			s->map[lblk] = phys;
+			retire_blk(s, old_phys);
 			bit_set(s->owned, lblk);
 			s->dirty_map[lblk / VMTR_MAP_ENTRIES] = 1;
 			src += n;
@@ -888,9 +994,11 @@ vmtr_write(VmtrStore *s, uint64_t offset, const void *buf, size_t len)
 int
 vmtr_trim(VmtrStore *s, uint64_t offset, size_t len)
 {
-	if (s->read_only || offset + len > s->disk_blocks * VMTR_BLCKSZ)
+	if (s->read_only || !in_disk(s, offset, len))
 		return -1;
 	pthread_rwlock_wrlock(&s->lock);
+	s->dirty = 1;
+	s->writes++;
 	uint64_t	start = (offset + VMTR_BLCKSZ - 1) / VMTR_BLCKSZ;
 	uint64_t	end = (offset + len) / VMTR_BLCKSZ;
 
@@ -898,6 +1006,10 @@ vmtr_trim(VmtrStore *s, uint64_t offset, size_t len)
 	{
 		if (s->map[b] != 0)
 		{
+			if (bit_get(s->owned, b))
+				blk_push(&s->free, s->map[b]);	/* in no saved header */
+			else
+				retire_blk(s, s->map[b]);
 			s->map[b] = 0;
 			bit_clr(s->owned, b);
 			s->dirty_map[b / VMTR_MAP_ENTRIES] = 1;
@@ -907,20 +1019,30 @@ vmtr_trim(VmtrStore *s, uint64_t offset, size_t len)
 	return 0;
 }
 
+/* Zeros the whole range, unlike a trim, which leaves partly covered blocks as they are. */
 int
-vmtr_flush(VmtrStore *s)
+vmtr_zero(VmtrStore *s, uint64_t offset, size_t len)
 {
-	if (s->read_only)
-		return 0;
-	pthread_rwlock_rdlock(&s->lock);
-	int			rc = full_fsync(s->fd);
+	static const uint8_t zeros[VMTR_BLCKSZ];
 
-	pthread_rwlock_unlock(&s->lock);
-	return rc;
+	if (s->read_only || !in_disk(s, offset, len))
+		return -1;
+
+	size_t		head = (size_t) ((VMTR_BLCKSZ - offset % VMTR_BLCKSZ) % VMTR_BLCKSZ);
+
+	if (head > len)
+		head = len;
+	size_t		tail = (len - head) % VMTR_BLCKSZ;
+
+	if (head > 0 && vmtr_write(s, offset, zeros, head) < 0)
+		return -1;
+	if (tail > 0 && vmtr_write(s, offset + len - tail, zeros, tail) < 0)
+		return -1;
+	return len > head + tail ? vmtr_trim(s, offset + head, len - head - tail) : 0;
 }
 
 static int
-write_dir_for_store(VmtrStore *s, uint64_t gen, uint32_t *out_dir_blk)
+write_dir_for_store(VmtrStore *s, uint64_t gen, int autosave, uint32_t *out_dir_blk)
 {
 	uint8_t		buf[VMTR_BLCKSZ];
 	int			any = 0;
@@ -941,7 +1063,10 @@ write_dir_for_store(VmtrStore *s, uint64_t gen, uint32_t *out_dir_blk)
 					break;
 				}
 			if (!nonzero)
+			{
+				retire_blk(s, s->map_blks[m]);
 				s->map_blks[m] = 0;
+			}
 			else
 			{
 				memset(buf, 0, VMTR_BLCKSZ);
@@ -951,6 +1076,7 @@ write_dir_for_store(VmtrStore *s, uint64_t gen, uint32_t *out_dir_blk)
 
 				if (pwrite_blk(s->fd, mblk, buf) < 0)
 					return -1;
+				retire_blk(s, s->map_blks[m]);
 				s->map_blks[m] = mblk;
 			}
 			s->dirty_map[m] = 0;
@@ -974,7 +1100,7 @@ write_dir_for_store(VmtrStore *s, uint64_t gen, uint32_t *out_dir_blk)
 		dir->level = 0;
 		memcpy(dir->ptr, s->map_blks, s->nmaps * sizeof(uint32_t));
 		vmtr_seal(dir, VMTR_KIND_DIR, gen);
-		*out_dir_blk = alloc_blk(s);
+		*out_dir_blk = autosave ? alloc_meta(s) : alloc_blk(s);
 		return pwrite_blk(s->fd, *out_dir_blk, buf);
 	}
 	else
@@ -995,7 +1121,7 @@ write_dir_for_store(VmtrStore *s, uint64_t gen, uint32_t *out_dir_blk)
 			cd->level = 0;
 			memcpy(cd->ptr, s->map_blks + base, cnt * sizeof(uint32_t));
 			vmtr_seal(cd, VMTR_KIND_DIR, gen);
-			cblks[c] = alloc_blk(s);
+			cblks[c] = autosave ? alloc_meta(s) : alloc_blk(s);
 			if (pwrite_blk(s->fd, cblks[c], buf) < 0)
 			{
 				free(cblks);
@@ -1009,16 +1135,20 @@ write_dir_for_store(VmtrStore *s, uint64_t gen, uint32_t *out_dir_blk)
 		top->level = 1;
 		memcpy(top->ptr, cblks, nchild * sizeof(uint32_t));
 		vmtr_seal(top, VMTR_KIND_DIR, gen);
-		*out_dir_blk = alloc_blk(s);
+		*out_dir_blk = autosave ? alloc_meta(s) : alloc_blk(s);
 		free(cblks);
 		return pwrite_blk(s->fd, *out_dir_blk, buf);
 	}
 }
 
-int
-vmtr_commit(VmtrStore *s, const char *mark,
-			const void *state_buf, size_t state_len,
-			uint64_t *out_gen, char *err, size_t errlen)
+/*
+ * Saves the current block map as the head root, under s->lock. An autosave root is replaced by the
+ * next save of the same session; one that a crash leaves behind is a root like any other.
+ * `barrier` orders the writes without waiting for the drive.
+ */
+static int
+save_root(VmtrStore *s, int autosave, int barrier, const char *mark,
+		  const void *state_buf, size_t state_len, char *err, size_t errlen)
 {
 	uint8_t		buf[VMTR_BLCKSZ];
 	VmtrRoot   *root = (VmtrRoot *) buf;
@@ -1026,34 +1156,24 @@ vmtr_commit(VmtrStore *s, const char *mark,
 				state_stream = 0,
 				root_blk,
 				root_list = 0;
+	uint32_t	prev = s->auto_blk ? s->auto_prev : s->head.head_root;
 	uint64_t	live = 0;
 	uint64_t	ts = now_us();
-	size_t		old_len = 0;
-	VmtrRootEnt *old_ents,
-			   *new_ents;
-	uint32_t	flags = 0;
-
-	if (s->read_only)
-	{
-		set_err(err, errlen, "store is read-only");
-		return -1;
-	}
-	pthread_rwlock_wrlock(&s->lock);
-
 	uint64_t	gen = s->gen;
+	size_t		old_len = 0;
+	uint32_t	flags = autosave ? VMTR_ROOT_AUTOSAVE : 0;
+	int			(*sync_file) (int) = barrier ? barrier_fsync : full_fsync;
 
-	if (write_dir_for_store(s, gen, &dir_blk) < 0)
+	if (write_dir_for_store(s, gen, autosave, &dir_blk) < 0)
 	{
 		set_err(err, errlen, "write dir failed: %s", strerror(errno));
-		pthread_rwlock_unlock(&s->lock);
 		return -1;
 	}
 	if (state_buf && state_len > 0)
 	{
-		if (write_stream_store(s, state_buf, state_len, gen, &state_stream) < 0)
+		if (write_stream_store(s, state_buf, state_len, gen, 0, &state_stream) < 0)
 		{
 			set_err(err, errlen, "write state stream failed: %s", strerror(errno));
-			pthread_rwlock_unlock(&s->lock);
 			return -1;
 		}
 		flags |= VMTR_ROOT_HAS_STATE;
@@ -1066,7 +1186,7 @@ vmtr_commit(VmtrStore *s, const char *mark,
 			live++;
 
 	memset(buf, 0, VMTR_BLCKSZ);
-	root->prev_root = s->head.head_root;
+	root->prev_root = prev;
 	root->flags = flags;
 	root->time_us = ts;
 	root->disk_blocks = s->disk_blocks;
@@ -1077,77 +1197,174 @@ vmtr_commit(VmtrStore *s, const char *mark,
 	if (mark && mark[0])
 		snprintf(root->name, sizeof(root->name), "%s", mark);
 	vmtr_seal(root, VMTR_KIND_ROOT, gen);
-	root_blk = alloc_blk(s);
+	root_blk = autosave ? alloc_meta(s) : alloc_blk(s);
 	if (pwrite_blk(s->fd, root_blk, buf) < 0)
 	{
 		set_err(err, errlen, "write root failed: %s", strerror(errno));
-		pthread_rwlock_unlock(&s->lock);
 		return -1;
 	}
 
-	old_ents = (VmtrRootEnt *) read_stream(s->fd, s->head.root_list, s->head.file_hwm, &old_len);
+	VmtrRootEnt *old_ents = (VmtrRootEnt *) read_stream(s->fd, s->head.root_list, s->head.file_hwm, &old_len);
+
 	if (old_len != (size_t) s->head.nroots * sizeof(VmtrRootEnt))
 	{
 		free(old_ents);
 		set_err(err, errlen, "corrupt root list");
-		pthread_rwlock_unlock(&s->lock);
 		return -1;
 	}
-	new_ents = calloc(s->head.nroots + 1, sizeof(VmtrRootEnt));
+	uint32_t	skip = (s->auto_blk && s->head.nroots > 0 && old_ents[0].blk == s->auto_blk) ? 1 : 0;
+	uint32_t	nroots = s->head.nroots - skip + 1;
+	VmtrRootEnt *new_ents = calloc(nroots, sizeof(VmtrRootEnt));
+
 	if (!new_ents)
 	{
 		free(old_ents);
 		set_err(err, errlen, "out of memory");
-		pthread_rwlock_unlock(&s->lock);
 		return -1;
 	}
 	new_ents[0].blk = root_blk;
-	new_ents[0].prev = s->head.head_root;
+	new_ents[0].prev = prev;
 	new_ents[0].gen = gen;
 	new_ents[0].time_us = ts;
 	new_ents[0].live_blocks = live;
 	new_ents[0].flags = flags;
 	if (mark && mark[0])
 		snprintf(new_ents[0].name, sizeof(new_ents[0].name), "%s", mark);
-	memcpy(new_ents + 1, old_ents, old_len);
+	if (nroots > 1)
+		memcpy(new_ents + 1, old_ents + skip, (nroots - 1) * sizeof(VmtrRootEnt));
 	free(old_ents);
 
-	if (write_stream_store(s, new_ents, (s->head.nroots + 1) * sizeof(VmtrRootEnt),
-						   gen, &root_list) < 0 ||
-		full_fsync(s->fd) < 0)
+	if (write_stream_store(s, new_ents, nroots * sizeof(VmtrRootEnt), gen, 1, &root_list) < 0 ||
+		sync_file(s->fd) < 0)
 	{
 		free(new_ents);
 		set_err(err, errlen, "write root list failed: %s", strerror(errno));
-		pthread_rwlock_unlock(&s->lock);
 		return -1;
 	}
 	free(new_ents);
 
-	s->head.seq++;
-	s->head.head_root = root_blk;
-	s->head.top_root = root_blk;
-	s->head.file_hwm = s->hwm;
-	s->head.root_list = root_list;
-	s->head.nroots++;
-	s->head.last_gen = gen;
-	s->head_slot ^= 1;
+	VmtrHead	head = s->head;
+
+	head.seq++;
+	head.head_root = root_blk;
+	head.top_root = root_blk;
+	head.file_hwm = s->hwm;
+	head.root_list = root_list;
+	head.nroots = nroots;
+	head.last_gen = gen;
 
 	memset(buf, 0, VMTR_BLCKSZ);
-	memcpy(buf, &s->head, sizeof(s->head));
+	memcpy(buf, &head, sizeof(head));
 	vmtr_seal(buf, VMTR_KIND_HEAD, 0);
-	if (pwrite_blk(s->fd, (uint32_t) s->head_slot, buf) < 0 || full_fsync(s->fd) < 0)
+
+	int			rc = pwrite_blk(s->fd, (uint32_t) (s->head_slot ^ 1), buf) < 0 ? -1 : sync_file(s->fd);
+
+	/* Also after an error, as the header may have been written: nothing it leads to may change. */
+	memset(s->owned, 0, (s->disk_blocks + 7) / 8);
+	if (rc < 0)
 	{
 		set_err(err, errlen, "write header failed: %s", strerror(errno));
-		pthread_rwlock_unlock(&s->lock);
 		return -1;
 	}
+	s->head = head;
+	s->head_slot ^= 1;
+	s->dirty = 0;
+	s->in_drive_cache = barrier;
 
-	memset(s->owned, 0, (s->disk_blocks + 7) / 8);
-	s->gen = gen + 1;
-	if (out_gen)
-		*out_gen = gen;
-	pthread_rwlock_unlock(&s->lock);
+	blk_move(&s->free, &s->cooling);
+	blk_move(&s->cooling, &s->retired);
+	blk_move(&s->cooling, &s->meta);
+	blk_move(&s->meta, &s->new_meta);
+	if (autosave)
+	{
+		s->auto_blk = root_blk;
+		s->auto_prev = prev;
+	}
+	else
+	{
+		s->auto_blk = 0;
+		s->gen = gen + 1;
+		if (s->fresh)
+			memset(s->fresh, 0, s->fresh_bytes);
+	}
 	return 0;
+}
+
+int
+vmtr_commit(VmtrStore *s, const char *mark,
+			const void *state_buf, size_t state_len,
+			uint64_t *out_gen, char *err, size_t errlen)
+{
+	if (s->read_only)
+	{
+		set_err(err, errlen, "store is read-only");
+		return -1;
+	}
+	pthread_rwlock_wrlock(&s->lock);
+
+	uint64_t	gen = s->gen;
+	int			rc = save_root(s, 0, 0, mark, state_buf, state_len, err, errlen);
+
+	pthread_rwlock_unlock(&s->lock);
+	if (rc == 0 && out_gen)
+		*out_gen = gen;
+	return rc;
+}
+
+/* A guest flush: what was written before it survives a crash of this process or of the Mac. */
+int
+vmtr_flush(VmtrStore *s)
+{
+	char		err[256];
+
+	if (s->read_only)
+		return 0;
+	/* Most of the waiting, with reads and writes still going on. */
+	if (full_fsync(s->fd) < 0)
+		return -1;
+	pthread_rwlock_wrlock(&s->lock);
+	int			rc = 0;
+
+	if (s->dirty)
+		rc = save_root(s, 1, 0, NULL, NULL, 0, err, sizeof(err));
+	else if (s->in_drive_cache && (rc = full_fsync(s->fd)) == 0)
+		s->in_drive_cache = 0;
+
+	pthread_rwlock_unlock(&s->lock);
+	return rc;
+}
+
+int
+vmtr_autosave(VmtrStore *s, char *err, size_t errlen)
+{
+	if (s->read_only)
+		return 0;
+	pthread_rwlock_rdlock(&s->lock);
+	int			dirty = s->dirty;
+
+	pthread_rwlock_unlock(&s->lock);
+	if (!dirty)
+		return 0;
+	if (fsync(s->fd) < 0)
+	{
+		set_err(err, errlen, "fsync: %s", strerror(errno));
+		return -1;
+	}
+	pthread_rwlock_wrlock(&s->lock);
+	int			rc = s->dirty ? save_root(s, 1, 1, NULL, NULL, 0, err, errlen) : 0;
+
+	pthread_rwlock_unlock(&s->lock);
+	return rc;
+}
+
+uint64_t
+vmtr_write_count(VmtrStore *s)
+{
+	pthread_rwlock_rdlock(&s->lock);
+	uint64_t	n = s->writes;
+
+	pthread_rwlock_unlock(&s->lock);
+	return n;
 }
 
 int
@@ -1445,7 +1662,15 @@ vmtr_gc(const char *path, uint64_t *out_freed_blocks, char *err, size_t errlen)
 		close(fd);
 		return -1;
 	}
-	mark_reachable(fd, &head, bits, &problems);
+	/* What cannot be read may lead to blocks that are in use. */
+	if (mark_reachable(fd, &head, bits, &problems) < 0 || problems > 0)
+	{
+		set_err(err, errlen, "%s: damaged (%u problems), so no space was reclaimed; see vm-tr fsck",
+				path, problems);
+		free(bits);
+		close(fd);
+		return -1;
+	}
 
 	/* Truncate trailing unused blocks, punch holes for interior ones. */
 	uint32_t	new_hwm = head.file_hwm;

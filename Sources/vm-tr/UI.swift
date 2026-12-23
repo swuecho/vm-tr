@@ -47,7 +47,7 @@ final class VmtrUI {
             die("could not bind 127.0.0.1:\(port) (try another --port)")
         }
 
-        for sig in [SIGINT, SIGTERM] {
+        for sig in [SIGINT, SIGTERM, SIGHUP] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
             src.setEventHandler { self.shutdown() }

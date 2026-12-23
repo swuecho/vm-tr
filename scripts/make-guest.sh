@@ -149,6 +149,8 @@ int main(int argc, char **argv) {
     if (ioctl(nfd, NBD_SET_BLKSIZE, 4096UL) < 0 ||
         ioctl(nfd, NBD_SET_SIZE_BLOCKS, export_size / 4096UL) < 0 ||
         ioctl(nfd, NBD_CLEAR_SOCK) < 0 ||
+        /* Without these the kernel takes a write as durable and never sends a flush. */
+        ioctl(nfd, NBD_SET_FLAGS, (unsigned long)(NBD_FLAG_HAS_FLAGS | NBD_FLAG_SEND_FLUSH)) < 0 ||
         ioctl(nfd, NBD_SET_SOCK, sp[0]) < 0) {
         perror("nbd ioctl"); return 1;
     }

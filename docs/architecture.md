@@ -41,10 +41,11 @@ Inspired by [`pgtr-file`](https://github.com/swuecho/pgtr-file):
 - **8 KB blocks** addressed by 32-bit block numbers (up to 32 TB per file).
 - **Dual alternating header slots (blocks 0 & 1)** sealed with hardware-accelerated CRC-32C; the valid slot with the higher sequence number wins.
 - **Immutable roots (`VmtrRoot`):** Each root points to a 1-level (`<= 32 GB`) or 2-level (`<= 64 TB`) `VmtrDir` → `VmtrMap` → 8 KB page tree and an optional `VmtrStream` holding saved `VZVirtualMachine` RAM state.
-- **Copy-on-write generations:** Between commits, the first write to a logical block allocates a fresh physical block; subsequent writes in the same generation overwrite that block in place. Nothing referenced by any kept root is ever overwritten.
+- **Copy-on-write generations:** After each save of the header, the first write to a logical block allocates another physical block; later writes overwrite that block in place. Nothing referenced by any kept root or by either header slot is ever overwritten.
+- **Autosaves:** A guest flush (`fsync`, `sync`) saves the block map as an autosave root before it is answered, and a running VM also autosaves when the guest pauses writing, at least every second. The next save replaces the autosave root and its blocks are reused two saves later, so autosaves add neither roots nor growing files. If `vm-tr` is killed, the VM starts again from the last one, which `vm-tr roots` then lists as `autosave`. Guest initrds up to 0.5.1 send no flushes: with them, a crash can lose up to about the last second, also after a `sync`.
 - **Crash-safe commits:** New data/map/dir/root/root-list blocks are flushed with `F_FULLFSYNC` on macOS before atomically flipping the active header slot and flushing again.
 - **Lock-free live reads:** `vm-tr roots` and `vm-tr status` read the dual CRC-32C headers and immutable root list without blocking on the running VM's `LOCK_EX`.
-- **Hole-punching GC:** `vm-tr drop` and `vm-tr gc` mark-and-sweep all blocks reachable from kept roots, punch holes (`F_PUNCHHOLE` on APFS / `FALLOC_FL_PUNCH_HOLE` on Linux), and truncate trailing free blocks.
+- **Hole-punching GC:** `vm-tr drop` and `vm-tr gc` mark-and-sweep all blocks reachable from kept roots, punch holes (`F_PUNCHHOLE` on APFS / `FALLOC_FL_PUNCH_HOLE` on Linux), and truncate trailing free blocks. A file with damaged metadata is left as it is.
 
 ---
 

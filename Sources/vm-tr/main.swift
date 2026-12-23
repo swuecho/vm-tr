@@ -305,6 +305,7 @@ case "roots":
             var info: [String] = []
             if e.blk == headBlk { info.append("* head") }
             if (e.flags & VMTR_ROOT_HAS_STATE) != 0 { info.append("ram") }
+            if (e.flags & VMTR_ROOT_AUTOSAVE) != 0 { info.append("autosave") }
             if !markName.isEmpty { info.append("mark=\(markName)") }
             let genCol = String(e.gen).padding(toLength: 6, withPad: " ", startingAt: 0)
             let blkCol = String(e.blk).padding(toLength: 6, withPad: " ", startingAt: 0)

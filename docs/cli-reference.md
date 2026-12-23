@@ -34,7 +34,7 @@
 ```bash
 # While a VM is running (from another terminal):
 vm-tr status dev.vmtr
-vm-tr mark dev.vmtr before-upgrade           # live CoW disk snapshot
+vm-tr mark dev.vmtr before-upgrade           # live CoW disk snapshot (the guest syncs first)
 vm-tr mark dev.vmtr warm-state --with-ram    # disk + VZVirtualMachine RAM state
 vm-tr stop dev.vmtr                          # ~0.13s graceful stop + commit root
 

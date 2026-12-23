@@ -26,7 +26,22 @@ uint32_t	vmtr_nroots(const VmtrStore *s);
 int			vmtr_read(VmtrStore *s, uint64_t offset, void *buf, size_t len);
 int			vmtr_write(VmtrStore *s, uint64_t offset, const void *buf, size_t len);
 int			vmtr_trim(VmtrStore *s, uint64_t offset, size_t len);
+int			vmtr_zero(VmtrStore *s, uint64_t offset, size_t len);
+
+/*
+ * Make all completed writes durable: saves the block map in an autosave root, which the next flush,
+ * autosave or commit of this store replaces.
+ */
 int			vmtr_flush(VmtrStore *s);
+
+/*
+ * The same without waiting for the drive, for writes no flush has followed: a crash of the process
+ * loses nothing saved, a power cut may lose the last saves but leaves a consistent disk.
+ */
+int			vmtr_autosave(VmtrStore *s, char *err, size_t errlen);
+
+/* Writes and trims so far: tells whether the disk is busy. */
+uint64_t	vmtr_write_count(VmtrStore *s);
 
 /*
  * Commit an immutable root for all current dirty writes (optionally named `mark`

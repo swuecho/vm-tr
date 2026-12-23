@@ -330,8 +330,11 @@ vmtr_nbd_serve(VmtrStore *store, int conn_fd)
 				if (vmtr_flush(store) < 0)
 					err_code = NBD_EIO;
 				break;
-			case NBD_CMD_TRIM:
 			case NBD_CMD_WRITE_ZEROES:
+				if (vmtr_zero(store, offset, len) < 0)
+					err_code = NBD_EIO;
+				break;
+			case NBD_CMD_TRIM:
 				if (vmtr_trim(store, offset, len) < 0)
 					err_code = NBD_EIO;
 				break;
