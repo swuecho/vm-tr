@@ -1,6 +1,6 @@
 import Foundation
 
-public let vmtrVersion = "0.5.0"
+public let vmtrVersion = "0.6.0"
 
 public func die(_ msg: String) -> Never {
     fflush(stdout) // the error comes last, also where both go to one pipe
