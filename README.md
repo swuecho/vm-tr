@@ -16,8 +16,8 @@
 Requires **macOS 14+ on Apple Silicon** (`arm64`). Zero Docker and no paid Apple Developer certificate needed (~13 MB self-contained release):
 
 ```bash
-curl -LO https://github.com/swuecho/vm-tr/releases/download/v0.5.0/vm-tr-v0.5.0-darwin-arm64.tar.gz
-tar -xzf vm-tr-v0.5.0-darwin-arm64.tar.gz && ./vm-tr-v0.5.0-darwin-arm64/install.sh
+curl -LO https://github.com/swuecho/vm-tr/releases/download/v0.6.0/vm-tr-v0.6.0-darwin-arm64.tar.gz
+tar -xzf vm-tr-v0.6.0-darwin-arm64.tar.gz && ./vm-tr-v0.6.0-darwin-arm64/install.sh
 vm-tr pull python:3.12-alpine py.vmtr && vm-tr run py.vmtr --mount "$PWD:/work:ro"
 ```
 
