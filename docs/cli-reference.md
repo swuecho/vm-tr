@@ -5,7 +5,7 @@
 | Command | Description |
 |---|---|
 | `vm-tr init FILE [--size SIZE \| --alpine]` | Create a sparse `.vmtr` disk (`4G` default) or CoW-clone the bundled Alpine template. |
-| `vm-tr pull IMAGE [OUT.vmtr] [--size SIZE]` | Pull a `linux/arm64` OCI image from Docker Hub / GHCR directly into a `.vmtr` VM (zero Docker). |
+| `vm-tr pull IMAGE [OUT.vmtr] [--size SIZE]` | Pull a `linux/arm64` OCI image from Docker Hub / GHCR directly into a `.vmtr` VM (zero Docker). Downloads are checked against their digests; zstd-compressed layers need the `zstd` command (`brew install zstd`). |
 | `vm-tr import RAW.img FILE` | Pack a raw disk image into `.vmtr` (skips zero blocks, marks `imported`). |
 | `vm-tr export FILE RAW.img [GEN\|MARK]` | Export the head root (or a specific generation/mark) to a sparse raw image. |
 | `vm-tr run FILE [OPTIONS]` | Boot the VM (`--cpus`, `--memory`, `--port H:G`, `--mount HOST:GUEST[:ro]`, `--headless`, `--host-loopback`, `--mac`, `--stop-timeout`, `--cmdline`, `--restore-state`, `--kernel`, `--initrd`). |
@@ -144,6 +144,7 @@ Requires Xcode Command Line Tools (`swift`, `cc`, `codesign`). Docker is only ne
 make test      # C CoW block store + NBD loopback protocol tests
 make build     # build .build/release/vm-tr and ad-hoc sign with vm-tr.entitlements
 make test-cli  # CLI smoke tests
+make test-pull # pulls from a local registry and checks the result in VMs (needs guest/)
 make dist      # package self-contained release tarball in dist/
 ```
 
@@ -164,6 +165,7 @@ examples/
   postgres/          Multi-VM PostgreSQL CoW branching demo (3 simultaneous VMs)
 Tests/
   test_vmtr.c        C unit & integration tests (CoW isolation, GC, fsck, NBD loopback)
+  test_pull.py       Image pull tests against a local registry
 Formula/
   vm-tr.rb           Homebrew formula
 ```

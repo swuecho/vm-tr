@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import VmtrHost
 import CVMtr
@@ -21,12 +22,11 @@ enum VmtrOCI {
         if let atIdx = s.firstIndex(of: "@") {
             ref = String(s[s.index(after: atIdx)...])
             s = String(s[..<atIdx])
-        } else if let colonIdx = s.lastIndex(of: ":") {
-            let after = s[s.index(after: colonIdx)...]
-            if !after.contains("/") {
-                ref = String(after)
-                s = String(s[..<colonIdx])
-            }
+        }
+        // With both a tag and a digest, the digest counts.
+        if let colonIdx = s.lastIndex(of: ":"), !s[colonIdx...].contains("/") {
+            if ref == "latest" { ref = String(s[s.index(after: colonIdx)...]) }
+            s = String(s[..<colonIdx])
         }
         let parts = s.split(separator: "/").map(String.init)
         let registry: String
@@ -49,6 +49,46 @@ enum VmtrOCI {
         let tag = ref.reference.replacingOccurrences(of: ":", with: "-")
         let clean = "\(base)-\(tag)".map { ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") ? $0 : "-" }
         return String(clean) + ".vmtr"
+    }
+
+    private static func failure(_ message: String, code: Int = 1) -> NSError {
+        NSError(domain: "vm-tr", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private static func makeURL(_ s: String) throws -> URL {
+        guard let url = URL(string: s) else { throw failure("not a valid registry address: \(s)") }
+        return url
+    }
+
+    /// What a registry sends must be what its digest names.
+    private static func check(_ hash: SHA256.Digest, against digest: String, _ what: String) throws {
+        guard digest.hasPrefix("sha256:") else { throw failure("\(what): unsupported digest \(digest)") }
+        let actual = "sha256:" + hash.map { String(format: "%02x", $0) }.joined()
+        guard actual == digest else { throw failure("\(what) is damaged: its checksum is \(actual), expected \(digest)") }
+    }
+
+    private static func sha256(of file: URL) throws -> SHA256.Digest {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let chunk = try autoreleasepool(invoking: { try handle.read(upToCount: 1 << 20) }), !chunk.isEmpty {
+            hash.update(data: chunk)
+        }
+        return hash.finalize()
+    }
+
+    /// The guest's tar knows gzip and plain archives; macOS has no zstd of its own.
+    private static func unpackZstd(_ file: URL) throws {
+        let folders = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+            + ["/opt/homebrew/bin", "/usr/local/bin"]
+        guard let tool = folders.map({ $0 + "/zstd" }).first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            throw failure("this image has zstd-compressed layers: install zstd first (brew install zstd)")
+        }
+        let packed = file.appendingPathExtension("zst")
+        try FileManager.default.moveItem(at: file, to: packed)
+        let proc = try Process.run(URL(fileURLWithPath: tool), arguments: ["-d", "-q", "--rm", packed.path, "-o", file.path])
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else { throw failure("zstd could not unpack a layer") }
     }
 
     private static func syncRequest(_ req: URLRequest) throws -> (Data, HTTPURLResponse) {
@@ -106,12 +146,13 @@ enum VmtrOCI {
         guard let realm = extract("realm") else {
             throw NSError(domain: "vm-tr", code: 1, userInfo: [NSLocalizedDescriptionKey: "unsupported WWW-Authenticate: \(wwwAuth)"])
         }
-        var comps = URLComponents(string: realm)!
+        guard var comps = URLComponents(string: realm) else { throw failure("unsupported WWW-Authenticate: \(wwwAuth)") }
         var items: [URLQueryItem] = comps.queryItems ?? []
         if let svc = extract("service") { items.append(URLQueryItem(name: "service", value: svc)) }
         if let scope = extract("scope") { items.append(URLQueryItem(name: "scope", value: scope)) }
         comps.queryItems = items
-        let req = URLRequest(url: comps.url!)
+        guard let url = comps.url else { throw failure("unsupported WWW-Authenticate: \(wwwAuth)") }
+        let req = URLRequest(url: url)
         let (data, http) = try syncRequest(req)
         guard http.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -121,7 +162,7 @@ enum VmtrOCI {
         return token
     }
 
-    private static func registryJSON(url: URL, accept: String, token: inout String?) throws -> [String: Any] {
+    private static func registryJSON(url: URL, accept: String, digest: String?, token: inout String?) throws -> [String: Any] {
         for attempt in 0..<2 {
             var req = URLRequest(url: url)
             req.setValue(accept, forHTTPHeaderField: "Accept")
@@ -138,6 +179,7 @@ enum VmtrOCI {
                     NSLocalizedDescriptionKey: "registry HTTP \(http.statusCode) for \(url.path): \(body)"
                 ])
             }
+            if let digest = digest { try check(SHA256.hash(data: data), against: digest, "the image's description") }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw NSError(domain: "vm-tr", code: 1, userInfo: [NSLocalizedDescriptionKey: "invalid JSON from registry"])
             }
@@ -174,8 +216,9 @@ enum VmtrOCI {
 
         print("pulling \(ref.displayName) (linux/arm64)...")
         var manifest = try registryJSON(
-            url: URL(string: "\(baseURL)/manifests/\(ref.reference)")!,
+            url: makeURL("\(baseURL)/manifests/\(ref.reference)"),
             accept: manifestAccept,
+            digest: ref.reference.contains(":") ? ref.reference : nil,
             token: &token
         )
 
@@ -191,8 +234,9 @@ enum VmtrOCI {
                 ])
             }
             manifest = try registryJSON(
-                url: URL(string: "\(baseURL)/manifests/\(digest)")!,
+                url: makeURL("\(baseURL)/manifests/\(digest)"),
                 accept: manifestAccept,
+                digest: digest,
                 token: &token
             )
         }
@@ -204,39 +248,51 @@ enum VmtrOCI {
         // Fetch image config (for Env / WorkingDir)
         var imageEnv: [String] = []
         if let cfgObj = manifest["config"] as? [String: Any], let cfgDigest = cfgObj["digest"] as? String {
-            if let cfgJSON = try? registryJSON(
-                url: URL(string: "\(baseURL)/blobs/\(cfgDigest)")!,
+            let cfgJSON = try registryJSON(
+                url: makeURL("\(baseURL)/blobs/\(cfgDigest)"),
                 accept: "application/vnd.oci.image.config.v1+json, application/vnd.docker.container.image.v1+json",
+                digest: cfgDigest,
                 token: &token
-            ), let cfgInner = cfgJSON["config"] as? [String: Any],
+            )
+            if let cfgInner = cfgJSON["config"] as? [String: Any],
                let envs = cfgInner["Env"] as? [String] {
                 imageEnv = envs
             }
         }
 
-        let tmpDir = "/tmp/vmtr-pull-\(getpid())"
-        try FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+        var template = Array((NSTemporaryDirectory() + "vmtr-pull.XXXXXX").utf8CString)
+        guard mkdtemp(&template) != nil else { throw failure("cannot make a temporary folder: \(String(cString: strerror(errno)))") }
+        let tmpDir = String(cString: template)
         defer { try? FileManager.default.removeItem(atPath: tmpDir) }
 
         var layerFiles: [(String, Bool)] = []
         for (idx, layer) in layers.enumerated() {
-            guard let digest = layer["digest"] as? String else { continue }
-            let mediaType = (layer["mediaType"] as? String) ?? ""
-            let isGzip = mediaType.contains("gzip") || mediaType.hasSuffix("+gzip") || mediaType.isEmpty
-            let fname = String(format: "layer-%03d.%@", idx, isGzip ? "tar.gz" : "tar")
+            let what = "layer \(idx + 1)/\(layers.count)"
+            guard let digest = layer["digest"] as? String else { throw failure("\(what) has no digest") }
+            let fname = String(format: "layer-%03d", idx)
             let destURL = URL(fileURLWithPath: "\(tmpDir)/\(fname)")
 
-            var req = URLRequest(url: URL(string: "\(baseURL)/blobs/\(digest)")!)
-            if let tok = token { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
-            let http = try downloadToFile(req, dest: destURL)
-            guard http.statusCode == 200 else {
-                throw NSError(domain: "vm-tr", code: http.statusCode, userInfo: [
-                    NSLocalizedDescriptionKey: "failed downloading layer \(idx + 1)/\(layers.count) (HTTP \(http.statusCode))"
-                ])
+            var status = 0
+            for attempt in 0..<2 {
+                var req = URLRequest(url: try makeURL("\(baseURL)/blobs/\(digest)"))
+                if let tok = token { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+                let http = try downloadToFile(req, dest: destURL)
+                status = http.statusCode
+                // A token can expire during a long pull.
+                guard status == 401, attempt == 0, let www = http.value(forHTTPHeaderField: "WWW-Authenticate") else { break }
+                token = try fetchBearerToken(from: www)
             }
+            guard status == 200 else { throw failure("failed downloading \(what) (HTTP \(status))", code: status) }
+            try check(sha256(of: destURL), against: digest, what)
             let sz = (try? FileManager.default.attributesOfItem(atPath: destURL.path)[.size] as? UInt64) ?? 0
-            print("  layer \(idx + 1)/\(layers.count): \(fmtBytes(sz))")
-            layerFiles.append((fname, isGzip))
+            print("  \(what): \(fmtBytes(sz))")
+
+            // By content: media types are not always right.
+            let handle = try FileHandle(forReadingFrom: destURL)
+            let magic = [UInt8](try handle.read(upToCount: 4) ?? Data())
+            try handle.close()
+            if magic == [0x28, 0xb5, 0x2f, 0xfd] { try unpackZstd(destURL) }
+            layerFiles.append((fname, magic.starts(with: [0x1f, 0x8b])))
         }
 
         // Write env exports file for guest /sbin/init
@@ -249,19 +305,8 @@ enum VmtrOCI {
         // Generate in-guest ext4 format + OCI layer extraction script
         var extractBlock = ""
         for (fname, isGzip) in layerFiles {
-            let flags = isGzip ? "-xzf" : "-xf"
             extractBlock += """
-            tar \(flags) "/work/\(fname)" -C /newroot
-            # Apply OCI whiteouts (.wh..wh..opq and .wh.<name>)
-            find /newroot -name '.wh..wh..opq' 2>/dev/null | while read -r opq; do
-              rm -f "$opq"
-            done
-            find /newroot -name '.wh.*' 2>/dev/null | while read -r wh; do
-              dir="$(dirname "$wh")"
-              base="$(basename "$wh")"
-              target="${base#.wh.}"
-              rm -rf "$dir/$target" "$wh"
-            done
+            add_layer "/work/\(fname)" \(isGzip ? "z" : "")
 
             """
         }
@@ -272,6 +317,32 @@ enum VmtrOCI {
         /sbin/mke2fs -q -t ext4 -F -b 4096 -L vmtr-root /dev/nbd0
         mkdir -p /newroot
         mount -t ext4 /dev/nbd0 /newroot
+
+        # add_layer FILE [z]: first what the layer takes away from the layers below it. `.wh.NAME` deletes
+        # NAME, `.wh..wh..opq` everything in its directory. These are not files of the image themselves.
+        add_layer() {
+          tar -t$2f "$1" > /layer.list
+          while IFS= read -r entry; do
+            path="/newroot/$entry"
+            case "/$entry/" in */../*) continue ;; esac
+            case "$entry" in
+              */.wh..wh..opq|.wh..wh..opq)
+                dir="${path%/*}"
+                if [ -d "$dir" ]; then find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; fi ;;
+              */.wh..wh.*|.wh..wh.*) ;;
+              */.wh.*|.wh.*)
+                name="${path##*/.wh.}"
+                case "$name" in ''|.|..) ;; *) rm -rf "${path%/*}/$name" ;; esac ;;
+              */)
+                path="${path%/}"
+                if [ -L "$path" ] || [ ! -d "$path" ]; then rm -f "$path"; fi ;;
+              *)
+                if [ -d "$path" ] && [ ! -L "$path" ]; then rm -rf "$path"; fi ;;
+            esac
+          done < /layer.list
+          tar -x$2f "$1" -C /newroot
+          find /newroot -name '.wh.*' -exec rm -rf {} +
+        }
         \(extractBlock)
         mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/dev/pts /newroot/tmp /newroot/run /newroot/sbin /newroot/sbin/vmtr /newroot/etc /newroot/root
         chmod 1777 /newroot/tmp
@@ -346,40 +417,47 @@ enum VmtrOCI {
 
         // Create fresh sparse .vmtr disk
         var errBuf = [CChar](repeating: 0, count: 256)
-        if vmtr_create(dst, diskBytes, &errBuf, errBuf.count) != 0 {
-            throw NSError(domain: "vm-tr", code: 1, userInfo: [NSLocalizedDescriptionKey: String(cString: errBuf)])
-        }
+        if vmtr_create(dst, diskBytes, &errBuf, errBuf.count) != 0 { throw failure(String(cString: errBuf)) }
+        var ready = false
+        defer { if !ready { try? FileManager.default.removeItem(atPath: dst) } }
 
         print("building ext4 .vmtr inside Linux 6.12 kernel...")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: selfExe)
         var pArgs = [
-            "run", dst, "--headless",
+            "run", dst,
             "--cpus", "2", "--memory", "512",
             "--mount", "\(tmpDir):/work:ro",
-            "--cmdline", "console=hvc0 vmtr.build=/work/build.sh"
+            "--cmdline", "console=hvc0 quiet vmtr.build=/work/build.sh"
         ]
         if let k = kernelOpt { pArgs += ["--kernel", k] }
         if let r = initrdOpt { pArgs += ["--initrd", r] }
         proc.arguments = pArgs
+        let console = Pipe()
         proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
+        proc.standardOutput = console
+        proc.standardError = console
         try proc.run()
+        let output = String(decoding: console.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else {
-            try? FileManager.default.removeItem(atPath: dst)
-            throw NSError(domain: "vm-tr", code: Int(proc.terminationStatus), userInfo: [
-                NSLocalizedDescriptionKey: "in-guest ext4 build failed (exit \(proc.terminationStatus))"
-            ])
+
+        // The VM stops the same way whether the script worked or not: only its console tells.
+        let lines = output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        let end = lines.lastIndex { $0.hasPrefix("[vmtr-build] exit=") }
+        guard proc.terminationStatus == 0, let end = end, lines[end] == "[vmtr-build] exit=0" else {
+            let isKernel = { (line: String) in line.range(of: "^\\[ *[0-9]+\\.[0-9]+\\]", options: .regularExpression) != nil }
+            let reason = lines[..<(end ?? lines.count)].last { !$0.isEmpty && !isKernel($0) } ?? "no output"
+            let hint = output.contains("No space left") ? " (the image needs more than --size \(sizeStr))" : ""
+            throw failure("building the disk failed: \(reason)\(hint)")
         }
 
         // Tag the freshly built root with a clean 'pulled' mark
-        if let s = vmtr_open(dst, 0, &errBuf, errBuf.count) {
-            var gen: UInt64 = 0
-            _ = vmtr_commit(s, "pulled", nil, 0, &gen, &errBuf, errBuf.count)
-            vmtr_close(s)
-        }
+        guard let s = vmtr_open(dst, 0, &errBuf, errBuf.count) else { throw failure(String(cString: errBuf)) }
+        var gen: UInt64 = 0
+        let rc = vmtr_commit(s, "pulled", nil, 0, &gen, &errBuf, errBuf.count)
+        vmtr_close(s)
+        guard rc == 0 else { throw failure(String(cString: errBuf)) }
+        ready = true
 
         var st = stat()
         let diskInfo = (stat(dst, &st) == 0) ? fmtBytes(UInt64(st.st_blocks) * 512) : "?"

@@ -1,6 +1,6 @@
 BIN=.build/release/vm-tr
 
-.PHONY: all build app test test-cli dist clean
+.PHONY: all build app test test-cli test-pull dist clean
 
 all: build
 
@@ -43,6 +43,10 @@ test-cli: build
 	kill $$UI; \
 	if [ "$$OK $$DENIED $$REBOUND" != "1 401 403" ]; then echo "ui: got $$OK $$DENIED $$REBOUND, expected 1 401 403"; exit 1; fi; \
 	echo "CLI smoke tests passed!"
+
+# Boots VMs, so it needs guest/ (or an installed release) and cannot run on GitHub's runners.
+test-pull: build
+	python3 Tests/test_pull.py $(BIN)
 
 dist:
 	./scripts/package-release.sh
