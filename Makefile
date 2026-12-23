@@ -1,6 +1,6 @@
 BIN=.build/release/vm-tr
 
-.PHONY: all build app test test-cli test-pull dist clean
+.PHONY: all build app test test-cli test-pull test-boot dist clean
 
 all: build
 
@@ -47,6 +47,9 @@ test-cli: build
 # Boots VMs, so it needs guest/ (or an installed release) and cannot run on GitHub's runners.
 test-pull: build
 	python3 Tests/test_pull.py $(BIN)
+
+test-boot: build
+	python3 Tests/test_boot.py $(BIN)
 
 dist:
 	./scripts/package-release.sh

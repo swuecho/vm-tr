@@ -64,6 +64,8 @@ Inspired by [`pgtr-file`](https://github.com/swuecho/pgtr-file):
 | `0x07` `CMD_TCP_FRAMED` | `[0x07, 0x00, port_hi, port_lo]` | Like `0x01`, but each relayed chunk is preceded by its length (4 bytes, BE) and length 0 ends a direction. `--port` and `--host-loopback` use it, so the end of a stream does not depend on a vsock half-close. |
 | `0x08` `CMD_SET_CLOCK` | `[0x08, 0x00, 0x00, 0x00]` | Reads 8 bytes (BE ns since 1970) and sets the clock. The host sends it every 10 s and right after a wake. |
 
+The agent starts before the root disk is mounted (step 3 above), so `0x04`, `0x05` and `0x06` wait until PID 1 has switched to it, at most 25 s. With `--init` there is no switch, and they run at once in the initrd.
+
 `[0x02, 0x01, 0x00, 0x00]` only sends `SIGTERM` to PID 1, which powers off itself (`--init`).
 
 With `--host-loopback` the agent also takes the guest's TCP connections to `10.0.2.2` (a BPF `sk_lookup` program hands it
