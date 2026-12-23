@@ -1,4 +1,5 @@
 import Foundation
+import VmtrHost
 import Virtualization
 
 /// 10.0.2.2 in the guest is this Mac's 127.0.0.1 (`--host-loopback`): the in-guest agent takes the guest's

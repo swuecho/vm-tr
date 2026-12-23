@@ -1,4 +1,5 @@
 import Foundation
+import VmtrHost
 import CVMtr
 
 /// Built-in stdio JSON-RPC 2.0 Model Context Protocol (MCP) server for `vm-tr`.

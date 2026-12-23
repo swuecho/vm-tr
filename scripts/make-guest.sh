@@ -290,7 +290,8 @@ chmod +x "$IR/init"
 RF=/tmp/rootfs
 mkdir -p "$RF/bin" "$RF/sbin" "$RF/etc" "$RF/proc" "$RF/sys" "$RF/dev" "$RF/tmp" "$RF/root" "$RF/var" "$RF/run" "$RF/usr/bin"
 cp /bin/busybox.static "$RF/bin/busybox"
-for cmd in sh ash ls cat echo mkdir rm cp mv touch sync mount umount ps uname free df dd grep awk sed vi poweroff reboot ip udhcpc hostname id ping wget; do
+for cmd in $(/bin/busybox.static --list); do
+  case "$cmd" in busybox|init) continue ;; esac
   ln -s busybox "$RF/bin/$cmd"
 done
 echo "vm-tr" > "$RF/etc/hostname"
@@ -341,8 +342,16 @@ echo "=== Welcome to Alpine Linux on vm-tr (single-file CoW .vmtr over vsock/NBD
 uname -a
 df -h /
 echo ""
+echo "BusyBox tools only, no package manager. For apk, pip or npm: vm-tr pull alpine:3.21"
+echo ""
 while true; do
-  /bin/sh
+  # A session of its own that opens the console: without a controlling terminal there is
+  # no job control, and Ctrl-C stops nothing.
+  if [ -c /dev/hvc0 ]; then
+    setsid sh -c '\''exec sh </dev/hvc0 >/dev/hvc0 2>&1'\''
+  else
+    /bin/sh
+  fi
   echo "Shell exited; powering off..."
   sync
   poweroff -f

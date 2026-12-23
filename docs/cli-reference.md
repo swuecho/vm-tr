@@ -23,6 +23,7 @@
 | `vm-tr gc FILE` | Mark-and-sweep unreachable blocks, punch holes (`F_PUNCHHOLE`), and truncate tail. |
 | `vm-tr fsck FILE` | Verify every root's headers, CRCs, directory/map trees, and block accounting. |
 | `vm-tr mcp` | Start the built-in stdio JSON-RPC 2.0 MCP server (11 composable VM tools). |
+| `vm-tr ui [DIR] [--port PORT] [--no-open]` | Open a local web page that shows the VMs in `DIR` running (see [Web UI](#web-ui)). |
 
 ---
 
@@ -82,6 +83,37 @@ vm-tr run --disk os.raw:ro --disk data.raw --mount "$PWD/ctl:/ctl" --init /ctl/i
 | `--stop-timeout SECONDS` | How long a stop may take before the VM is cut off (default 3; 0: no limit). With `--init`, the script gets the `SIGTERM` and powers off itself; otherwise the agent powers off after at most 2 s. |
 | `--host-loopback` | `10.0.2.2` in the guest is this Mac's `127.0.0.1`, any TCP port. Off by default: it opens the Mac's local services to the guest. |
 | `--mac ADDR` | A fixed MAC address, so the guest keeps its IP address. By default each boot gets a new one, and macOS holds each lease for a day. |
+
+---
+
+## Web UI
+
+```bash
+vm-tr ui ~/vms        # the .vmtr files in ~/vms, on http://127.0.0.1:7070
+```
+
+The page shows each VM's console (boot log included), CPU, memory, network, processes and snapshots, and can create, start, stop, snapshot, branch, rewind and delete VMs. Deleting moves the `.vmtr` file to the Trash.
+
+- **Consoles:** a VM started from the page has its console there, a terminal you can type in. A VM started elsewhere keeps its console in that terminal; the page shows its usage and runs single commands in it.
+- **Not listed:** VMs run only from raw disks (`vm-tr run --disk`), which have no control socket.
+- **Lifetime:** Ctrl-C stops the UI and, gracefully, the VMs started from it. VMs started elsewhere keep running.
+- **Access:** the server listens on `127.0.0.1` only, and its API needs the random token in the link it prints. Anyone with that link can run commands in your VMs.
+- **In the guest:** usage is read with `sh` and `cat` over the agent, so images without them show no figures.
+
+## Mac App
+
+```bash
+make app                                       # builds dist/vm-tr.app
+open dist/vm-tr.app                            # then choose a folder of .vmtr files
+open -n dist/vm-tr.app --args -folder ~/vms    # or name it; the app remembers the last one
+```
+
+The app does what the web page does, in a native window. Both use the same engine (`Sources/VmtrHost`), and both can have the same folder open; a VM's console is in the one that started it.
+
+- **Contents:** the app carries its own signed `vm-tr`, and the guest kernel, initrd and Alpine template if `guest/` has them. Otherwise it uses the ones `install.sh` installed.
+- **Lifetime:** quitting stops, gracefully, the VMs started from the app, after asking.
+- **Dependency:** the app is a package of its own (`app/`) because its terminal is [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) (MIT). The `vm-tr` command still builds without dependencies.
+- **Signature:** the build is signed ad hoc, for the Mac that built it. Giving it to others needs a Developer ID signature and notarization.
 
 ---
 

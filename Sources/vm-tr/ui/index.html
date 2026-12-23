@@ -1,0 +1,777 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vm-tr</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f3f4f3; --surface: #ffffff; --ink: #191919; --ink2: #5f6361; --line: #dfe2e0; --hover: #eceeec;
+  --series: #257de0; --good: #0aac23; --bad: #b32728; --action: #1d1f1e; --action-ink: #ffffff;
+  --term: #131615; --term-ink: #d7dcd9; --term-ink2: #8f9a94;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #111312; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --line: #303030; --hover: #242625;
+    --series: #338ced; --bad: #f07a7a; --action: #efefef; --action-ink: #191919; --term: #0b0d0c;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, sans-serif; }
+button, input, select { font: inherit; color: inherit; }
+button { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { background: var(--hover); }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: var(--action); color: var(--action-ink); border-color: var(--action); }
+button.primary:hover:not(:disabled) { background: var(--action); opacity: .85; }
+button.small { padding: 2px 8px; font-size: 12px; }
+:focus-visible { outline: 2px solid var(--series); outline-offset: 1px; }
+h1, h2 { margin: 0; font-weight: 600; }
+h1 { font-size: 20px; overflow-wrap: anywhere; }
+h2 { font-size: 14px; }
+.muted { color: var(--ink2); }
+.num { font-variant-numeric: tabular-nums; }
+[hidden] { display: none !important; }
+
+.app { display: grid; grid-template-columns: 248px minmax(0, 1fr); min-height: 100vh; }
+aside { border-right: 1px solid var(--line); padding: 16px 12px; }
+.brand { display: flex; align-items: center; justify-content: space-between; padding: 0 6px 4px; }
+.brand b { font: 600 16px var(--mono); }
+#dir { padding: 0 6px 12px; font-size: 12px; overflow-wrap: anywhere; }
+#vms { list-style: none; margin: 0; padding: 0; }
+#vms button { width: 100%; display: grid; grid-template-columns: 10px minmax(0, 1fr); gap: 0 9px; align-items: center; text-align: left; border-color: transparent; background: none; padding: 7px 6px; }
+#vms button:hover { background: var(--hover); }
+#vms button[aria-current=true] { background: var(--surface); border-color: var(--line); }
+#vms .name { overflow: hidden; text-overflow: ellipsis; }
+#vms .sub { grid-column: 2; font-size: 12px; color: var(--ink2); }
+.dot { width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--ink2); }
+.dot.running { background: var(--good); border-color: var(--good); }
+.dot.starting { border-color: var(--good); }
+
+main { padding: 16px 20px 28px; min-width: 0; }
+header { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin-bottom: 14px; }
+header .title { flex: 1 1 220px; min-width: 0; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.actions label { display: flex; align-items: center; gap: 6px; color: var(--ink2); }
+select, input { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+#notice { display: flex; gap: 12px; align-items: start; justify-content: space-between; border: 1px solid var(--bad); color: var(--bad); border-radius: 6px; padding: 8px 12px; margin-bottom: 14px; overflow-wrap: anywhere; }
+
+.stats { display: grid; grid-template-columns: repeat(2, minmax(200px, 1fr)) repeat(3, minmax(100px, auto)); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 14px; }
+.stat { padding: 10px 14px; border-left: 1px solid var(--line); min-width: 0; }
+.stat:first-child { border-left: 0; }
+.stat .k { font-size: 12px; color: var(--ink2); }
+.stat .v { font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.stat .v small { font-size: 12px; font-weight: 400; color: var(--ink2); }
+.spark { position: relative; height: 36px; margin-top: 4px; }
+.spark svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.spark path { vector-effect: non-scaling-stroke; }
+.spark .cross { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--ink2); pointer-events: none; }
+.spark .tip { position: absolute; bottom: 100%; transform: translateX(-50%); background: var(--ink); color: var(--surface); font-size: 12px; padding: 2px 7px; border-radius: 4px; white-space: nowrap; pointer-events: none; }
+
+.work { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 14px; align-items: start; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.panel + .panel { margin-top: 14px; }
+.panel > .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 9px 14px; border-bottom: 1px solid var(--line); min-height: 44px; }
+.empty { padding: 14px; color: var(--ink2); }
+
+.console { background: var(--term); color: var(--term-ink); border-color: var(--term); overflow: hidden; color-scheme: dark; }
+.console .top { border-color: #2a2f2c; }
+.console .top .muted { color: var(--term-ink2); font-size: 12px; }
+#screen { position: relative; overflow-anchor: none; height: calc(33.6em + 10px); /* 24 rows */ overflow: auto; padding: 0 14px 10px; font: 13px/1.4 var(--mono); cursor: text; }
+#screen .row { white-space: pre; height: 1.4em; }
+#screen .cursor { box-shadow: inset 0 0 0 1px var(--term-ink2); }
+#screen:focus-within .cursor { background: var(--term-ink); color: var(--term); }
+#keys { position: absolute; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; overflow: hidden; }
+#away { padding: 14px; }
+#away p { margin: 0 0 12px; color: var(--term-ink2); max-width: 65ch; }
+#runForm { display: flex; gap: 8px; }
+#runForm input { flex: 1; min-width: 0; font-family: var(--mono); background: transparent; border-color: #3a413d; }
+#runForm button { background: var(--term-ink); color: #131615; }
+#runOut { font: 13px/1.4 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0 0; max-height: 24em; overflow: auto; }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; font-weight: 400; color: var(--ink2); font-size: 12px; }
+th, td { padding: 4px 14px; }
+th.num, td.num { text-align: right; padding-left: 0; }
+tbody tr { border-top: 1px solid var(--line); }
+td.cmd { font-family: var(--mono); max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+#roots { list-style: none; margin: 0; padding: 10px 14px 6px; }
+#roots li { position: relative; padding: 0 0 14px 20px; }
+#roots li::before { content: ""; position: absolute; left: 0; top: 5px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--ink2); background: var(--surface); z-index: 1; }
+#roots li.head::before { background: var(--ink); border-color: var(--ink); }
+#roots li:not(:last-child)::after { content: ""; position: absolute; left: 4px; top: 12px; bottom: -6px; width: 2px; background: var(--line); }
+#roots .mark { font-weight: 600; overflow-wrap: anywhere; }
+#roots .meta { font-size: 12px; color: var(--ink2); }
+#roots .ops { display: flex; gap: 6px; margin-top: 5px; }
+
+dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--ink); padding: 20px; width: min(420px, calc(100vw - 32px)); }
+dialog::backdrop { background: rgb(0 0 0 / .4); }
+dialog p { margin: 8px 0 0; color: var(--ink2); }
+dialog label { display: block; margin-top: 14px; }
+dialog label span { display: block; margin-bottom: 4px; }
+dialog input, dialog select { width: 100%; }
+dialog .err { color: var(--bad); overflow-wrap: anywhere; }
+dialog .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+
+@media (max-width: 1080px) {
+  .work { grid-template-columns: minmax(0, 1fr); }
+  .stats { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .stat { grid-column: span 2; border-top: 1px solid var(--line); }
+  .stat.wide { grid-column: span 3; border-top: 0; }
+  .stat:nth-child(3) { border-left: 0; }
+}
+@media (max-width: 720px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  aside { border-right: 0; border-bottom: 1px solid var(--line); }
+  main { padding: 16px 12px; }
+  .stat .v { font-size: 16px; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand"><b>vm-tr</b><button class="small" id="newVM">New VM</button></div>
+    <div id="dir" class="muted"></div>
+    <ul id="vms" aria-label="Virtual machines"></ul>
+  </aside>
+  <main>
+    <div id="notice" role="alert" hidden><span></span><button class="small">Dismiss</button></div>
+    <div id="none" class="empty" hidden></div>
+    <div id="vm" hidden>
+      <header>
+        <div class="title"><h1 id="name"></h1><div id="state" class="muted"></div></div>
+        <div class="actions">
+          <label id="cpusL">CPUs <select id="cpus"><option>1</option><option selected>2</option><option>4</option><option>8</option></select></label>
+          <label id="memL">Memory <select id="mem"><option value="512">512 MB</option><option value="1024" selected>1 GB</option><option value="2048">2 GB</option><option value="4096">4 GB</option></select></label>
+          <button id="start" class="primary">Start</button>
+          <button id="stop">Stop</button>
+          <button id="delete">Delete</button>
+        </div>
+      </header>
+
+      <section class="stats" aria-label="Live usage">
+        <div class="stat wide"><div class="k">CPU</div><div class="v" id="sCpu"></div><div class="spark" id="gCpu"></div></div>
+        <div class="stat wide"><div class="k">Memory</div><div class="v" id="sMem"></div><div class="spark" id="gMem"></div></div>
+        <div class="stat"><div class="k">Booted in</div><div class="v" id="sBoot"></div></div>
+        <div class="stat"><div class="k">Uptime</div><div class="v" id="sUp"></div></div>
+        <div class="stat"><div class="k">Network in / out</div><div class="v" id="sNet"></div></div>
+      </section>
+
+      <div class="work">
+        <section class="panel console" aria-label="Console">
+          <div class="top"><h2>Console</h2><span class="muted" id="conHint"></span></div>
+          <div id="screen" hidden><textarea id="keys" aria-label="Console input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea><div id="rows"></div></div>
+          <div id="away" hidden>
+            <p id="awayText"></p>
+            <form id="runForm"><input id="runCmd" aria-label="Command to run in the VM" placeholder="uname -a" autocomplete="off" spellcheck="false"><button>Run</button></form>
+            <pre id="runOut" hidden></pre>
+          </div>
+        </section>
+        <div>
+          <section class="panel">
+            <div class="top"><h2>Processes</h2><span class="muted num" id="procCount"></span></div>
+            <div id="procs"></div>
+          </section>
+          <section class="panel">
+            <div class="top"><h2>Snapshots</h2><button class="small" id="mark">Take snapshot</button></div>
+            <ol id="roots"></ol>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+<dialog id="dlg"><form><h2></h2><p class="text"></p><div class="fields"></div><p class="err" role="alert" hidden></p>
+  <div class="foot"><button type="button" class="cancel">Cancel</button><button class="primary ok"></button></div></form></dialog>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+
+// The token arrives after '#'. Keeping it there makes a reload and a bookmark work.
+const token = location.hash.slice(1);
+addEventListener("hashchange", () => location.reload()); // a newer link opened in this tab
+
+async function api(method, path, body, raw) {
+  let res;
+  try {
+    res = await fetch("/api/" + path, { method, headers: { "X-VMTR-Token": token }, body: raw ?? (body && JSON.stringify(body)) });
+  } catch { throw new Error("vm-tr ui is not running any more. Start it again and open the link it prints."); }
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error);
+  return data;
+}
+const vmPath = (name, op) => `vms/${encodeURIComponent(name)}/${op}`;
+
+function bytes(n) {
+  for (const [u, s] of [["GB", 2 ** 30], ["MB", 2 ** 20], ["KB", 1024]]) if (n >= s) return (n / s).toFixed(n / s < 10 ? 1 : 0) + " " + u;
+  return Math.round(n) + " B";
+}
+function duration(s) {
+  s = Math.floor(s);
+  if (s < 60) return s + " s";
+  if (s < 3600) return `${Math.floor(s / 60)} m ${s % 60} s`;
+  return `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} m`;
+}
+
+// ---------------------------------------------------------------- terminal
+// A VT100/xterm subset, 24 rows and as wide as its panel: what shells, top, vi and package managers print.
+const ROWS = 24, KEEP = 3000;
+const PALETTE = ["#4b534f", "#f07a7a", "#7fce86", "#e2c069", "#7db2f5", "#d59ae6", "#74cbd0", "#d7dcd9",
+  "#7c8781", "#ff9d9d", "#a2e6a8", "#f5da8d", "#a5cbff", "#e9bdf5", "#9ee6ea", "#ffffff"];
+function color256(n) {
+  if (n < 16) return PALETTE[n];
+  if (n >= 232) { const v = 8 + (n - 232) * 10; return `rgb(${v},${v},${v})`; }
+  const f = k => k ? 55 + k * 40 : 0; n -= 16;
+  return `rgb(${f(Math.floor(n / 36))},${f(Math.floor(n / 6) % 6)},${f(n % 6)})`;
+}
+
+class Terminal {
+  constructor(screen, rows, reply) {
+    Object.assign(this, { screen, box: rows, reply, stick: true, cols: 80 });
+    // New output keeps the view at the bottom unless the reader has scrolled up.
+    // Scroll events arrive late, when more rows may be there: only a move upwards counts as leaving.
+    let at = 0;
+    screen.addEventListener("scroll", () => {
+      if (screen.scrollHeight - screen.scrollTop - screen.clientHeight < 30) this.stick = true;
+      else if (screen.scrollTop < at) this.stick = false;
+      at = screen.scrollTop;
+    });
+    this.reset();
+  }
+  reset() {
+    this.decoder = new TextDecoder();
+    this.box.replaceChildren(); this.stick = true;
+    this.lines = []; this.dirty = new Set();
+    this.x = this.y = 0; this.wrap = false; this.style = ""; this.sgr = {};
+    this.top = 0; this.bottom = ROWS - 1; this.saved = null; this.alt = null;
+    this.showCursor = true; this.appKeys = false; this.pending = ""; this.answer = false;
+    for (let i = 0; i < ROWS; i++) this.addLine();
+    this.paint();
+  }
+  // Older lines keep their text when the panel narrows; the 24 live rows are cut to the new width.
+  resize(cols) {
+    if (cols === this.cols) return;
+    this.cols = cols;
+    this.lines.forEach((l, i) => {
+      if (l.ch.length > cols && i >= this.lines.length - ROWS) { l.ch.length = l.st.length = cols; }
+      while (l.ch.length < cols) { l.ch.push(" "); l.st.push(""); }
+      this.touch(l);
+    });
+    this.alt = this.alt && { ...this.alt, rows: this.alt.rows.map(r => ({ ch: Array.from({ length: cols }, (_, i) => r.ch[i] ?? " "), st: Array.from({ length: cols }, (_, i) => r.st[i] ?? "") })) };
+    this.x = Math.min(this.x, cols - 1); this.wrap = false;
+  }
+  blank() { return { ch: Array(this.cols).fill(" "), st: Array(this.cols).fill("") }; }
+  addLine() {
+    const l = this.blank(); l.el = el("div", { className: "row" });
+    this.lines.push(l); this.box.append(l.el); this.touch(l);
+    if (this.lines.length > KEEP) { const old = this.lines.shift(); old.el.remove(); this.dirty.delete(old); }
+  }
+  line(y = this.y) { return this.lines[this.lines.length - ROWS + y]; }
+  touch(l) { this.dirty.add(l); if (!this.queued) { this.queued = true; requestAnimationFrame(() => this.paint()); } }
+
+  write(data) {
+    let s = this.pending + this.decoder.decode(data, { stream: true });
+    this.pending = "";
+    this.touch(this.line());
+    for (let i = 0; i < s.length;) {
+      const c = s[i];
+      if (c === "\x1b") {
+        const n = this.escape(s, i);
+        if (n === 0) { this.pending = s.length - i < 4096 ? s.slice(i) : ""; break; }
+        i += n; continue;
+      }
+      const ch = String.fromCodePoint(s.codePointAt(i)); i += ch.length;
+      if (c >= " " && c !== "\x7f") this.put(ch);
+      else if (c === "\n" || c === "\v" || c === "\f") this.down();
+      else if (c === "\r") { this.x = 0; this.wrap = false; }
+      else if (c === "\b") { if (this.x > 0) this.x--; this.wrap = false; }
+      else if (c === "\t") this.x = Math.min(this.cols - 1, (this.x >> 3) + 1 << 3);
+    }
+    this.touch(this.line());
+  }
+  put(ch) {
+    if (this.wrap) { this.x = 0; this.down(); }
+    const l = this.line(); l.ch[this.x] = ch; l.st[this.x] = this.style; this.touch(l);
+    if (this.x === this.cols - 1) this.wrap = true; else this.x++;
+  }
+  down() {
+    this.wrap = false; this.touch(this.line());
+    if (this.y === this.bottom) this.scroll(this.top, this.bottom, 1); else if (this.y < ROWS - 1) this.y++;
+  }
+  copy(to, from) { to.ch = from.ch; to.st = from.st; this.touch(to); }
+  clear(l, a = 0, b = this.cols) { for (let i = a; i < b; i++) { l.ch[i] = " "; l.st[i] = this.sgr.bg ? `background:${this.sgr.bg}` : ""; } this.touch(l); }
+  scroll(top, bottom, n) {
+    if (n > 0 && top === 0 && bottom === ROWS - 1 && !this.alt) { while (n--) this.addLine(); return; }
+    const size = bottom - top + 1, by = Math.min(Math.abs(n), size);
+    for (let k = 0; k < size; k++) {
+      const y = n > 0 ? top + k : bottom - k, src = n > 0 ? y + by : y - by;
+      if (src >= top && src <= bottom) this.copy(this.line(y), this.line(src));
+      else { Object.assign(this.line(y), this.blank()); this.clear(this.line(y)); }
+    }
+  }
+  move(x, y) {
+    this.touch(this.line());
+    this.x = Math.max(0, Math.min(this.cols - 1, x)); this.y = Math.max(0, Math.min(ROWS - 1, y)); this.wrap = false;
+    this.touch(this.line());
+  }
+  // Length of the escape sequence at i, 0 if its end has not arrived.
+  escape(s, i) {
+    const k = s[i + 1];
+    if (k === undefined) return 0;
+    if (k === "[") {
+      let j = i + 2;
+      while (j < s.length && (s[j] < "@" || s[j] > "~")) j++;
+      if (j >= s.length) return 0;
+      this.csi(s.slice(i + 2, j), s[j]);
+      return j - i + 1;
+    }
+    if (k === "]" || k === "P" || k === "_" || k === "^") {
+      for (let j = i + 2; j < s.length; j++) {
+        if (s[j] === "\x07") return j - i + 1;
+        if (s[j] === "\x1b" && s[j + 1] === "\\") return j - i + 2;
+      }
+      return 0;
+    }
+    if ("()*+#%".includes(k)) return s.length > i + 2 ? 3 : 0;
+    if (k === "7") this.saved = [this.x, this.y, this.style, { ...this.sgr }];
+    else if (k === "8") this.restore();
+    else if (k === "D") this.down();
+    else if (k === "E") { this.x = 0; this.down(); }
+    else if (k === "M") { if (this.y === this.top) this.scroll(this.top, this.bottom, -1); else this.move(this.x, this.y - 1); }
+    else if (k === "c") { const a = this.answer; this.reset(); this.answer = a; }
+    return 2;
+  }
+  restore() { if (this.saved) { this.move(this.saved[0], this.saved[1]); this.style = this.saved[2]; this.sgr = { ...this.saved[3] }; } }
+  csi(args, f) {
+    const priv = /^[?>=!]/.test(args) ? args[0] : "";
+    const p = args.slice(priv.length).split(/[;:]/).map(v => parseInt(v) || 0);
+    const n = Math.max(1, p[0]), l = this.line();
+    if (priv) {
+      if (priv !== "?" || (f !== "h" && f !== "l")) return;
+      const on = f === "h";
+      for (const m of p) {
+        if (m === 1) this.appKeys = on;
+        else if (m === 25) { this.showCursor = on; this.touch(l); }
+        else if (m === 1049 || m === 47 || m === 1047) this.altScreen(on);
+      }
+      return;
+    }
+    switch (f) {
+      case "A": this.move(this.x, this.y - n); break;
+      case "B": case "e": this.move(this.x, this.y + n); break;
+      case "C": case "a": this.move(this.x + n, this.y); break;
+      case "D": this.move(this.x - n, this.y); break;
+      case "E": this.move(0, this.y + n); break;
+      case "F": this.move(0, this.y - n); break;
+      case "G": case "`": this.move(n - 1, this.y); break;
+      case "d": this.move(this.x, n - 1); break;
+      case "H": case "f": this.move(Math.max(1, p[1] || 1) - 1, n - 1); break;
+      case "J":
+        if (p[0] === 0) { this.clear(l, this.x); for (let y = this.y + 1; y < ROWS; y++) this.clear(this.line(y)); }
+        else if (p[0] === 1) { this.clear(l, 0, this.x + 1); for (let y = 0; y < this.y; y++) this.clear(this.line(y)); }
+        else for (let y = 0; y < ROWS; y++) this.clear(this.line(y));
+        break;
+      case "K": this.clear(l, p[0] === 0 ? this.x : 0, p[0] === 1 ? this.x + 1 : this.cols); break;
+      case "L": if (this.y >= this.top && this.y <= this.bottom) this.scroll(this.y, this.bottom, -n); break;
+      case "M": if (this.y >= this.top && this.y <= this.bottom) this.scroll(this.y, this.bottom, n); break;
+      case "S": this.scroll(this.top, this.bottom, n); break;
+      case "T": this.scroll(this.top, this.bottom, -n); break;
+      case "P": case "@": {
+        const c = Math.min(n, this.cols - this.x), sp = Array(c).fill(" "), st = Array(c).fill("");
+        if (f === "P") { l.ch.splice(this.x, c); l.ch.push(...sp); l.st.splice(this.x, c); l.st.push(...st); }
+        else { l.ch.splice(this.x, 0, ...sp); l.ch.length = this.cols; l.st.splice(this.x, 0, ...st); l.st.length = this.cols; }
+        this.touch(l); break;
+      }
+      case "X": this.clear(l, this.x, Math.min(this.cols, this.x + n)); break;
+      case "r": {
+        const b = p[1] ? Math.min(ROWS, p[1]) : ROWS;
+        if (n < b) { this.top = n - 1; this.bottom = b - 1; this.move(0, 0); }
+        break;
+      }
+      case "s": this.saved = [this.x, this.y, this.style, { ...this.sgr }]; break;
+      case "u": this.restore(); break;
+      case "n": if (this.answer) { if (p[0] === 6) this.reply(`\x1b[${this.y + 1};${this.x + 1}R`); else if (p[0] === 5) this.reply("\x1b[0n"); } break;
+      case "c": if (this.answer) this.reply("\x1b[?1;2c"); break;
+      case "m": this.setStyle(p); break;
+    }
+  }
+  altScreen(on) {
+    if (on === !!this.alt) return;
+    if (on) {
+      this.alt = { rows: Array.from({ length: ROWS }, (_, y) => ({ ch: [...this.line(y).ch], st: [...this.line(y).st] })), x: this.x, y: this.y };
+      for (let y = 0; y < ROWS; y++) this.clear(this.line(y));
+    } else {
+      const a = this.alt; this.alt = null;
+      a.rows.forEach((r, y) => this.copy(this.line(y), r)); this.move(a.x, a.y);
+    }
+    this.top = 0; this.bottom = ROWS - 1;
+  }
+  setStyle(p) {
+    const g = this.sgr;
+    for (let i = 0; i < p.length; i++) {
+      const v = p[i];
+      if (v === 0) { for (const k in g) delete g[k]; }
+      else if (v === 1) g.bold = true; else if (v === 2) g.dim = true; else if (v === 4) g.under = true; else if (v === 7) g.inv = true;
+      else if (v === 22) g.bold = g.dim = false; else if (v === 24) g.under = false; else if (v === 27) g.inv = false;
+      else if (v >= 30 && v <= 37) g.fg = PALETTE[v - 30]; else if (v >= 90 && v <= 97) g.fg = PALETTE[v - 82];
+      else if (v >= 40 && v <= 47) g.bg = PALETTE[v - 40]; else if (v >= 100 && v <= 107) g.bg = PALETTE[v - 92];
+      else if (v === 39) g.fg = null; else if (v === 49) g.bg = null;
+      else if (v === 38 || v === 48) {
+        const k = v === 38 ? "fg" : "bg";
+        if (p[i + 1] === 5) { g[k] = color256(Math.min(255, p[i + 2] || 0)); i += 2; }
+        else if (p[i + 1] === 2) { g[k] = `rgb(${p[i + 2] || 0},${p[i + 3] || 0},${p[i + 4] || 0})`; i += 4; }
+      }
+    }
+    const fg = g.inv ? g.bg || "var(--term)" : g.fg, bg = g.inv ? g.fg || "var(--term-ink)" : g.bg;
+    this.style = (fg ? `color:${fg};` : "") + (bg ? `background:${bg};` : "") + (g.bold ? "font-weight:700;" : "") + (g.dim ? "opacity:.65;" : "") + (g.under ? "text-decoration:underline;" : "");
+  }
+  paint() {
+    this.queued = false;
+    const cur = this.showCursor ? this.line() : null;
+    for (const l of this.dirty) {
+      let end = l.ch.length;
+      while (end > 0 && l.ch[end - 1] === " " && !l.st[end - 1]) end--;
+      if (l === cur) end = Math.max(end, this.x + 1);
+      const out = [];
+      for (let i = 0; i < end;) {
+        const at = l === cur && i === this.x;
+        let j = i + 1;
+        if (!at) while (j < end && l.st[j] === l.st[i] && !(l === cur && j === this.x)) j++;
+        const text = l.ch.slice(i, j).join("");
+        if (at || l.st[i]) { const e = el("span", { textContent: text }); e.style.cssText = l.st[i]; if (at) e.className = "cursor"; out.push(e); }
+        else out.push(text);
+        i = j;
+      }
+      l.el.replaceChildren(...out);
+    }
+    this.dirty.clear();
+    if (this.stick) this.screen.scrollTop = this.screen.scrollHeight;
+  }
+}
+
+// ---------------------------------------------------------------- state
+let list = { vms: [] }, selected = sessionStorage.getItem("vm"), busy = {};
+let stream = null;        // { name, session, abort }
+let hist = [], last = null, samplingFor = null;
+const vm = () => list.vms.find(v => v.name === selected);
+
+function notice(text) { $("notice").hidden = !text; $("notice").firstElementChild.textContent = text || ""; }
+$("notice").querySelector("button").onclick = () => notice("");
+
+// ---------------------------------------------------------------- console
+let outbox = "", sending = false;
+async function type(text) {
+  if (!stream) return;
+  outbox += text;
+  if (sending) return;
+  sending = true;
+  const to = stream;
+  try {
+    while (outbox && stream === to) { const t = outbox; outbox = ""; await api("POST", vmPath(to.name, "input"), null, t); }
+  } catch (e) { if (stream === to && vm()?.state === "running") notice(e.message); }
+  outbox = ""; sending = false;
+}
+const term = new Terminal($("screen"), $("rows"), type);
+
+// The guest cannot see the panel's size over a serial console, so it is told.
+let told = "", fitTimer;
+function fit() {
+  if ($("screen").hidden) return;
+  const probe = el("span", { textContent: "0".repeat(100) }); probe.style.cssText = "position:absolute;visibility:hidden";
+  $("rows").append(probe); const w = probe.getBoundingClientRect().width / 100; probe.remove();
+  term.resize(Math.max(40, Math.min(250, Math.floor(($("screen").clientWidth - 28) / w))));
+  tellSize();
+}
+async function tellSize() {
+  const v = vm(), key = v && `${v.console} ${term.cols}`;
+  if (!v?.consoleLive || !v.bootMs || told === key) return;
+  told = key;
+  try { await api("POST", vmPath(v.name, "size"), { rows: ROWS, cols: term.cols }); } catch { told = ""; }
+}
+new ResizeObserver(() => { clearTimeout(fitTimer); fitTimer = setTimeout(fit, 100); }).observe($("screen"));
+
+async function follow(name, session) {
+  stream?.abort.abort();
+  const me = stream = { name, session, abort: new AbortController() };
+  term.reset();
+  try {
+    const res = await fetch("/api/" + vmPath(name, "console"), { headers: { "X-VMTR-Token": token }, signal: me.abort.signal });
+    if (!res.ok) throw 0;
+    let replay = +res.headers.get("X-Replay-Bytes");
+    term.answer = replay === 0;
+    for (const reader = res.body.getReader(); ;) {
+      const { done, value } = await reader.read();
+      if (done || stream !== me) break;
+      const past = value.subarray(0, replay);
+      if (past.length) { term.write(past); replay -= past.length; }
+      if (!replay) { term.answer = true; if (value.length > past.length) term.write(value.subarray(past.length)); }
+    }
+  } catch { }
+  if (stream !== me) return;
+  term.answer = false; me.ended = true;
+  poll();
+}
+
+const KEYS = { Enter: "\r", Backspace: "\x7f", Tab: "\t", Escape: "\x1b", Delete: "\x1b[3~", PageUp: "\x1b[5~", PageDown: "\x1b[6~", Insert: "\x1b[2~" };
+const CURSOR = { ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D", Home: "H", End: "F" };
+$("keys").addEventListener("keydown", e => {
+  if (e.isComposing || e.metaKey || (e.key === "Tab" && e.shiftKey)) return; // Shift+Tab leaves the console
+  let out = KEYS[e.key];
+  if (CURSOR[e.key]) out = (term.appKeys ? "\x1bO" : "\x1b[") + CURSOR[e.key];
+  if (e.ctrlKey && !e.altKey && /^[a-z\[\\\]]$/i.test(e.key)) out = String.fromCharCode(e.key.toUpperCase().charCodeAt(0) & 31);
+  if (!out) return;
+  e.preventDefault(); type(out); $("screen").scrollTop = 1e9;
+});
+function flushKeys() { const k = $("keys"); if (k.value) { type(k.value.replace(/\r?\n/g, "\r")); k.value = ""; $("screen").scrollTop = 1e9; } }
+$("keys").addEventListener("input", e => { if (!e.isComposing) flushKeys(); });
+$("keys").addEventListener("compositionend", flushKeys);
+$("screen").addEventListener("mouseup", () => { if (!String(getSelection())) $("keys").focus({ preventScroll: true }); });
+
+$("runForm").onsubmit = async e => {
+  e.preventDefault();
+  const command = $("runCmd").value.trim(), name = selected;
+  if (!command) return;
+  const btn = e.target.querySelector("button"); btn.disabled = true;
+  let text;
+  try { const r = await api("POST", vmPath(name, "exec"), { command }); text = `$ ${command}\n${r.output}` + (r.code ? `[exit code ${r.code}]` : ""); }
+  catch (err) { text = err.message; }
+  btn.disabled = false;
+  if (name === selected) { $("runOut").hidden = false; $("runOut").textContent = text; }
+};
+
+// ---------------------------------------------------------------- live usage
+async function sample() {
+  const v = vm();
+  if (!v || v.state !== "running" || document.hidden || samplingFor === v.name) return;
+  const name = samplingFor = v.name, pid = v.pid;
+  try {
+    const s = await api("GET", vmPath(name, "usage"));
+    if (name !== selected || vm()?.pid !== pid) return;
+    s.ps = s.processes;
+    if (last && last.up < s.up) {
+      const dt = s.up - last.up, before = new Map(last.ps.map(p => [p.pid, p.ticks]));
+      s.cpu = 100 * (1 - (s.idle - last.idle) / Math.max(1, s.total - last.total));
+      s.rxRate = (s.rx - last.rx) / dt; s.txRate = (s.tx - last.tx) / dt;
+      for (const p of s.ps) p.cpu = before.has(p.pid) ? Math.max(0, (p.ticks - before.get(p.pid)) / dt) : 0;
+      hist.push({ at: Date.now(), cpu: Math.max(0, Math.min(100, s.cpu)), mem: s.memUsed });
+      if (hist.length > 90) hist.shift();
+    }
+    const firstSample = !last;
+    last = s; drawUsage();
+    if (firstSample) setTimeout(sample, 500); // rates need two
+  } catch { } finally { if (samplingFor === name) samplingFor = null; }
+}
+function clearUsage() { hist = []; last = null; }
+
+function drawUsage() {
+  const v = vm(), s = v?.state === "running" ? last : null, dash = "–";
+  const val = (id, main, small) => $(id).replaceChildren(main, ...(small ? [" ", el("small", { textContent: small })] : []));
+  val("sCpu", s?.cpu != null ? Math.round(s.cpu) + "%" : dash, s && `of ${s.cores} core${s.cores > 1 ? "s" : ""}`);
+  val("sMem", s ? bytes(s.memUsed) : dash, s && `of ${bytes(s.memTotal)}`);
+  val("sBoot", v?.state === "running" && v.bootMs ? (v.bootMs / 1000).toFixed(2) + " s" : dash);
+  val("sUp", s ? duration(s.up) : dash);
+  val("sNet", s?.rxRate != null ? `${bytes(s.rxRate)} / ${bytes(s.txRate)}` : dash, s?.rxRate != null && "per s");
+  spark($("gCpu"), s ? hist.map(h => h.cpu) : [], 100, x => Math.round(x) + "%", "CPU");
+  spark($("gMem"), s ? hist.map(h => h.mem) : [], s?.memTotal || 1, bytes, "Memory");
+
+  $("procCount").textContent = s ? s.ps.length : "";
+  if (!s) { $("procs").replaceChildren(el("div", { className: "empty", textContent: v?.state === "stopped" ? "Start the VM to see what runs in it." : "Waiting for the VM…" })); return; }
+  const body = el("tbody");
+  for (const p of s.ps.sort((a, b) => (b.cpu || 0) - (a.cpu || 0) || b.rss - a.rss).slice(0, 12))
+    body.append(el("tr", {}, el("td", { className: "cmd", textContent: p.name, title: `${p.name}, pid ${p.pid}` }), el("td", { className: "num", textContent: p.pid }),
+      el("td", { className: "num", textContent: p.cpu == null ? dash : Math.round(p.cpu) + "%" }), el("td", { className: "num", textContent: bytes(p.rss) })));
+  $("procs").replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, el("th", { textContent: "Name" }), el("th", { className: "num", textContent: "PID" }),
+    el("th", { className: "num", textContent: "CPU" }), el("th", { className: "num", textContent: "Memory" }))), body));
+}
+
+function spark(box, data, max, fmt, label) {
+  const N = 90;
+  if (!box.svg) {
+    box.innerHTML = `<svg viewBox="0 0 ${N - 1} 100" preserveAspectRatio="none" role="img"><path d="M0 100H${N - 1}" stroke="var(--line)"/><path class="a" fill="var(--series)" fill-opacity=".1"/><path class="l" fill="none" stroke="var(--series)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg><div class="cross" hidden></div><div class="tip" hidden></div>`;
+    box.svg = box.firstChild; box.cross = box.children[1]; box.tip = box.children[2];
+    box.onpointermove = e => { const r = box.getBoundingClientRect(); box.at = (e.clientX - r.left) / r.width; box.hover(); };
+    box.onpointerleave = () => { box.at = null; box.hover(); };
+  }
+  const x0 = N - data.length;
+  const pts = data.map((v, i) => `${x0 + i} ${(100 - 96 * Math.min(1, v / max)).toFixed(1)}`);
+  box.querySelector(".l").setAttribute("d", pts.length > 1 ? "M" + pts.join("L") : "");
+  box.querySelector(".a").setAttribute("d", pts.length > 1 ? `M${x0} 100L${pts.join("L")}V100Z` : "");
+  box.svg.setAttribute("aria-label", data.length ? `${label}, last ${data.length} samples, now ${fmt(data.at(-1))}` : `${label}, no data`);
+  const times = hist.map(h => h.at);
+  box.hover = () => {
+    const show = box.at != null && data.length > 0;
+    box.cross.hidden = box.tip.hidden = !show;
+    if (!show) return;
+    const i = Math.max(0, Math.min(data.length - 1, Math.round(box.at * (N - 1)) - x0));
+    box.cross.style.left = box.tip.style.left = 100 * (x0 + i) / (N - 1) + "%";
+    const ago = Math.round((Date.now() - times[i]) / 1000);
+    box.tip.textContent = fmt(data[i]) + (ago > 1 ? `, ${ago} s ago` : ", now");
+  };
+  box.hover();
+}
+
+// ---------------------------------------------------------------- VM list and details
+const WORD = { running: "Running", starting: "Starting", stopped: "Stopped" };
+let drawnRoots = "";
+function draw() {
+  $("dir").textContent = list.dir || "";
+  if (!vm()) selected = (list.vms.find(v => v.state === "running") || list.vms[0])?.name;
+  const v = vm();
+  const focus = document.activeElement?.dataset?.vm;
+  $("vms").replaceChildren(...list.vms.map(m => {
+    const b = el("button", { onclick: () => select(m.name) }, el("span", { className: "dot " + m.state }), el("span", { className: "name", textContent: m.name.replace(/\.vmtr$/, ""), title: m.name }),
+      el("span", { className: "sub", textContent: `${WORD[m.state]}, ${bytes(m.diskBytes || 0)} on disk` }));
+    b.dataset.vm = m.name; b.setAttribute("aria-current", m.name === selected);
+    return el("li", {}, b);
+  }));
+  if (focus) $("vms").querySelector(`[data-vm="${focus}"]`)?.focus();
+  $("vm").hidden = !v; $("none").hidden = !!v || !list.dir;
+  $("none").textContent = "No .vmtr files in this folder yet. Create one with New VM.";
+  document.title = v ? `${v.name.replace(/\.vmtr$/, "")}: ${WORD[v.state].toLowerCase()} – vm-tr` : "vm-tr";
+  if (!v) return;
+
+  const stopped = v.state === "stopped", b = busy[v.name];
+  $("name").textContent = v.name;
+  $("state").textContent = v.error || (b || WORD[v.state]) + (v.pid ? `, process ${v.pid}` : "") + `, ${bytes(v.diskBytes || 0)} on disk`;
+  for (const id of ["cpusL", "memL", "start", "delete"]) $(id).hidden = !stopped;
+  $("stop").hidden = stopped;
+  $("delete").disabled = !!b; $("start").disabled = !!b || !list.canBoot; $("stop").disabled = !!b || v.state !== "running";
+  $("start").title = list.canBoot ? "" : "No guest kernel found";
+  $("mark").disabled = !!b || v.state === "starting";
+
+  // This UI's console, live or as the last run left it, unless the VM now runs elsewhere.
+  const mine = v.console && (v.consoleLive || stopped);
+  $("screen").hidden = !mine; $("away").hidden = !!mine;
+  $("runForm").hidden = v.state !== "running"; if (v.state !== "running") $("runOut").hidden = true;
+  $("awayText").textContent = !list.canBoot && stopped ? "No guest kernel found, so VMs cannot boot. Install the vm-tr release bundle, or set VM_TR_KERNEL and VM_TR_INITRD, then restart vm-tr ui."
+    : stopped ? "The VM's output appears here once it starts." : "This VM was started outside this page, so its console is in that terminal. You can still run commands in it.";
+  $("conHint").textContent = !mine ? "" : v.consoleLive ? "Click to type. Shift+Tab leaves." : "Output of the last run";
+  if (mine && stream?.session !== v.console) { fit(); follow(v.name, v.console); }
+  tellSize();
+  if (!mine && stream) { stream.abort.abort(); stream = null; }
+
+  const roots = JSON.stringify([v.name, v.roots, stopped, !!b]);
+  if (roots !== drawnRoots) { drawnRoots = roots; drawRoots(v, stopped, b); }
+  drawUsage();
+}
+function drawRoots(v, stopped, b) {
+  $("roots").replaceChildren(...[...(v.roots || [])].sort((x, y) => y.gen - x.gen).map(r => {
+    const label = r.mark || (r.bytes ? `Root ${r.gen}` : "Empty disk"), when = new Date(r.time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    const ops = el("div", { className: "ops" }, el("button", { className: "small", textContent: "Branch", disabled: !!b, onclick: () => branch(v, r, label) }));
+    if (!r.head) ops.append(el("button", { className: "small", textContent: "Rewind to this", disabled: !stopped || !!b, title: stopped ? "" : "Stop the VM first", onclick: () => rewind(v, r, label) }));
+    if (!r.bytes) ops.replaceChildren(); // nothing to boot from
+    return el("li", { className: r.head ? "head" : "" }, el("div", { className: "mark", textContent: label }),
+      el("div", { className: "meta", textContent: [r.head && "Current", r.mark && `root ${r.gen}`, when, bytes(r.bytes) + (r.ram ? " and saved RAM" : "")].filter(Boolean).join(", ") }), ops);
+  }));
+}
+function select(name) {
+  if (name === selected) return;
+  selected = name; sessionStorage.setItem("vm", name); clearUsage(); notice("");
+  $("runOut").hidden = true; draw(); sample();
+}
+
+let polling = null, again = false;
+function poll() {
+  if (polling) { again = true; return polling; }
+  return polling = (async () => {
+    do {
+      again = false;
+      try {
+        const before = vm();
+        list = await api("GET", "vms");
+        const v = vm();
+        if (before?.name !== v?.name || before?.pid !== v?.pid) { clearUsage(); setTimeout(sample); }
+        if (poll.failed) { poll.failed = false; notice(""); }
+        draw();
+      } catch (e) { poll.failed = true; notice(e.message); }
+    } while (again);
+    polling = null;
+  })();
+}
+
+// ---------------------------------------------------------------- actions
+async function act(name, word, fn, until) {
+  busy[name] = word; notice(""); draw();
+  try {
+    await fn();
+    if (until) for (let i = 0; i < 100; i++) { await poll(); const v = list.vms.find(m => m.name === name); if (!v || until(v)) break; await new Promise(r => setTimeout(r, 100)); }
+  } catch (e) { notice(e.message); }
+  delete busy[name]; await poll(); draw();
+}
+$("start").onclick = () => { const n = selected; act(n, "Starting", () => api("POST", vmPath(n, "start"), { cpus: +$("cpus").value, memory: +$("mem").value }), v => v.state === "running" && v.bootMs || v.state === "stopped").then(() => { if (n === selected && vm()?.consoleLive) $("keys").focus({ preventScroll: true }); }); };
+$("stop").onclick = () => { const n = selected; act(n, "Stopping", () => api("POST", vmPath(n, "stop")), v => v.state === "stopped"); };
+
+function ask({ title, text = "", ok, working, fields = [], setup, run }) {
+  const d = $("dlg"), f = d.firstElementChild, err = f.querySelector(".err"), go = f.querySelector(".ok"), inputs = {};
+  f.querySelector("h2").textContent = title; f.querySelector(".text").textContent = text;
+  f.querySelector(".fields").replaceChildren(...fields.map(x => {
+    if (x.options) {
+      const pick = inputs[x.id] = el("select", {}, ...x.options.map(([value, text]) => el("option", { value, textContent: text })));
+      return el("label", {}, el("span", { textContent: x.label }), pick);
+    }
+    const i = inputs[x.id] = el("input", { value: x.value || "", placeholder: x.placeholder || "", required: !x.optional, autocomplete: "off", spellcheck: false });
+    return el("label", {}, el("span", { textContent: x.label }), i);
+  }));
+  const reset = () => { go.textContent = ok; go.disabled = false; };
+  reset(); err.hidden = true;
+  f.querySelector(".cancel").onclick = () => d.close();
+  f.onsubmit = async e => {
+    e.preventDefault(); go.disabled = true; go.textContent = working; err.hidden = true;
+    try { await run(Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, i.value.trim()]))); d.close(); await poll(); }
+    catch (x) { err.textContent = x.message; err.hidden = false; reset(); }
+  };
+  setup?.(inputs, f.querySelector(".text"));
+  d.showModal(); (Object.values(inputs)[0] || go).focus(); Object.values(inputs)[0]?.select?.();
+}
+$("delete").onclick = () => { const n = selected; ask({
+  title: `Delete ${n.replace(/\.vmtr$/, "")}?`, ok: "Move to Trash", working: "Deleting…", text: "Moves the VM's disk and all its snapshots to the Trash. You can put it back from there.",
+  run: () => api("POST", vmPath(n, "delete")),
+}); };
+const file = n => n.endsWith(".vmtr") ? n : n + ".vmtr";
+function free(base) { let i = 1, n; do n = `${base}-${i++}`; while (list.vms.some(v => v.name === n + ".vmtr")); return n; }
+
+const IMAGES = [["alpine:3.21", "Alpine 3.21, installs packages with apk"], ["python:3.12-alpine", "Python 3.12"], ["node:22-alpine", "Node.js 22"], ["ubuntu:24.04", "Ubuntu 24.04"], ["other", "Another container image"]];
+$("newVM").onclick = () => ask({
+  title: "New VM", ok: "Create VM", working: "Creating…", text: " ",
+  fields: [{ id: "name", label: "Name", value: free("vm") },
+    { id: "from", label: "Start from", options: [...IMAGES, ...(list.hasAlpine ? [["", "Minimal Linux, basic commands only"]] : [])] },
+    { id: "image", label: "Image name", optional: true }],
+  setup: (inputs, text) => {
+    const update = () => {
+      const from = inputs.from.value;
+      inputs.image.parentElement.hidden = from !== "other"; inputs.image.required = from === "other";
+      text.textContent = from ? "Downloads the image from its registry (Docker Hub unless the name says otherwise). This can take a minute."
+        : "Ready at once and works offline. It has no Python, Node or package manager.";
+    };
+    inputs.from.onchange = update; update();
+  },
+  run: async v => { await api("POST", "vms", { name: file(v.name), image: v.from === "other" ? v.image : v.from }); await poll(); select(file(v.name)); },
+});
+$("mark").onclick = () => { const v = vm(); ask({
+  title: "Take snapshot", ok: "Take snapshot", working: "Saving…", text: "Keeps the disk as it is now, so you can branch from it or rewind to it.",
+  fields: [{ id: "name", label: "Name", placeholder: "before-upgrade" }], run: x => api("POST", vmPath(v.name, "mark"), x),
+}); };
+const branch = (v, r, label) => ask({
+  title: `Branch from ${label}`, ok: "Create branch", working: "Creating…", text: "Makes a new VM from this snapshot. It takes almost no disk space until the two differ.",
+  fields: [{ id: "to", label: "New VM's name", value: free(v.name.replace(/\.vmtr$/, "")) }],
+  run: async x => { await api("POST", vmPath(v.name, "branch"), { to: file(x.to), gen: r.gen }); await poll(); select(file(x.to)); },
+});
+const rewind = (v, r, label) => ask({
+  title: `Rewind to ${label}?`, ok: "Rewind", working: "Rewinding…", text: "The VM's next start uses the disk as it was then. Newer snapshots are kept, so you can return to them.",
+  run: () => api("POST", vmPath(v.name, "set-head"), { gen: r.gen }),
+});
+
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { poll(); sample(); } });
+setInterval(() => { if (!document.hidden) poll(); }, 1500);
+setInterval(sample, 2000);
+poll();
+</script>
+</body>
+</html>

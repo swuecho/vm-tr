@@ -1,4 +1,5 @@
 import Foundation
+import VmtrHost
 import Virtualization
 import CVMtr
 

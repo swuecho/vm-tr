@@ -32,6 +32,13 @@ vm-tr exec py.vmtr -- python3 --version
 vm-tr stop py.vmtr && vm-tr set-head py.vmtr clean
 ```
 
+### See It Running
+
+```bash
+vm-tr ui                              # live consoles, usage and snapshots in your browser
+make app && open dist/vm-tr.app       # the same as a Mac app (from a checkout)
+```
+
 ---
 
 ## Documentation

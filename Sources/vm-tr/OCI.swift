@@ -1,4 +1,5 @@
 import Foundation
+import VmtrHost
 import CVMtr
 
 /// Pure-Swift OCI v2 image puller (`vm-tr pull IMAGE [OUT.vmtr] [--size SIZE]`).
@@ -325,7 +326,13 @@ enum VmtrOCI {
         SH=/bin/sh
         [ -x /bin/bash ] && SH=/bin/bash
         while true; do
-          $SH
+          # A session of its own that opens the console: without a controlling terminal there is
+          # no job control, and Ctrl-C stops nothing.
+          if [ -c /dev/hvc0 ]; then
+            $BB setsid $BB sh -c 'exec "$0" </dev/hvc0 >/dev/hvc0 2>&1' "$SH"
+          else
+            $SH
+          fi
           $BB sync
           $BB poweroff -f
         done
