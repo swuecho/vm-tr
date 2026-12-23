@@ -145,6 +145,7 @@ make test      # C CoW block store + NBD loopback protocol tests
 make build     # build .build/release/vm-tr and ad-hoc sign with vm-tr.entitlements
 make test-cli  # CLI smoke tests
 make test-pull # pulls from a local registry and checks the result in VMs (needs guest/)
+make test-boot # commands and copies sent while VMs boot (needs guest/)
 make dist      # package self-contained release tarball in dist/
 ```
 
@@ -166,6 +167,7 @@ examples/
 Tests/
   test_vmtr.c        C unit & integration tests (CoW isolation, GC, fsck, NBD loopback)
   test_pull.py       Image pull tests against a local registry
+  test_boot.py       exec and cp while a VM boots
 Formula/
   vm-tr.rb           Homebrew formula
 ```

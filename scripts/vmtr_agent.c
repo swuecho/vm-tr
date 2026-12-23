@@ -17,6 +17,8 @@
  *   [0x07, 0x00, port_hi, port_lo] -> like 0x01, but the relayed bytes are framed (see relay_framed).
  *   [0x08, 0x00, 0x00,    0x00]    -> set the clock: host sends 8 bytes, BE ns since 1970; no reply.
  *
+ * The agent starts before the root disk is mounted. 0x04, 0x05 and 0x06 wait for it (see wait_for_root).
+ *
  * Shutdown with 0x01 as its second byte only sends SIGTERM to PID 1, which then powers off itself
  * (vm-tr run --init).
  *
@@ -67,6 +69,9 @@
 
 #define MAX_ACTIVE_CONNS	256
 #define BUF_SZ				32768
+
+#define ROOT_WAIT_MS		25000	/* below the 30 s that the UIs wait for a command */
+#define MOUNTS_WAIT_MS		1000
 
 static atomic_int active_conns = 0;
 
@@ -564,9 +569,13 @@ serve_loopback(void *arg)
 	return NULL;
 }
 
+/* True if the kernel command line has `word`, or, if that ends with '=', a word that starts with it. */
 static int
 cmdline_has(const char *word)
 {
+	size_t		len = strlen(word);
+	int			prefix = len > 0 && word[len - 1] == '=';
+
 	char		buf[4096];
 	int			fd = open("/proc/cmdline", O_RDONLY);
 	ssize_t		n = fd < 0 ? -1 : read(fd, buf, sizeof(buf) - 1);
@@ -577,8 +586,42 @@ cmdline_has(const char *word)
 		return 0;
 	buf[n] = '\0';
 	for (char *w = strtok(buf, " \n"); w; w = strtok(NULL, " \n"))
-		if (strcmp(w, word) == 0)
+		if (prefix ? strncmp(w, word, len) == 0 : strcmp(w, word) == 0)
 			return 1;
+	return 0;
+}
+
+static struct stat initrd_root;
+static atomic_int root_ready = 0;
+
+/*
+ * Waits until PID 1 has left the initrd for the root disk: before that, commands would run in the initrd
+ * and files written there would be lost. Then gives the guest's init a moment to mount /proc and /dev;
+ * one that never does is no error. Returns -1 if the disk did not get mounted in time.
+ */
+static int
+wait_for_root(void)
+{
+	struct stat sb;
+	int			ms = 0;
+
+	if (atomic_load(&root_ready))
+		return 0;
+	while (stat("/proc/1/root", &sb) < 0 ||
+		   (sb.st_dev == initrd_root.st_dev && sb.st_ino == initrd_root.st_ino))
+	{
+		if (ms >= ROOT_WAIT_MS)
+			return -1;
+		usleep(5000);
+		ms += 5;
+	}
+	for (ms = 0; ms < MOUNTS_WAIT_MS; ms += 5)
+	{
+		if (access("/proc/1/root/proc/1", F_OK) == 0 && access("/proc/1/root/dev/null", F_OK) == 0)
+			break;
+		usleep(5000);
+	}
+	atomic_store(&root_ready, 1);
 	return 0;
 }
 
@@ -1042,6 +1085,12 @@ handle_client(void *arg)
 		if (read_exact(vfd, ns, sizeof(ns)) == 0)
 			set_clock((int64_t) get_be64(ns));
 	}
+	else if ((hdr[0] == CMD_EXEC || hdr[0] == CMD_WRITE_FILE || hdr[0] == CMD_READ_FILE) &&
+			 wait_for_root() < 0)
+	{
+		status = 0x01;
+		(void) write(vfd, &status, 1);
+	}
 	else if (hdr[0] == CMD_EXEC)
 	{
 		uint16_t	cmd_len = (uint16_t) (((uint16_t) hdr[2] << 8) | hdr[3]);
@@ -1080,6 +1129,10 @@ main(void)
 
 	signal(SIGPIPE, SIG_IGN);
 	ensure_loopback_up();
+
+	/* With these /init stays in the initrd, and commands run there. */
+	if (cmdline_has("vmtr.init=") || cmdline_has("vmtr.build=") || stat("/", &initrd_root) < 0)
+		atomic_store(&root_ready, 1);
 
 	lfd = socket(AF_VSOCK, SOCK_STREAM, 0);
 	if (lfd < 0)
